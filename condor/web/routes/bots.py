@@ -3,12 +3,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import aiohttp
 from fastapi import APIRouter, Depends, HTTPException
 
 from config_manager import get_config_manager
 from condor.web.auth import get_current_user
 import yaml
 
+from condor.web.hummingbot_client_helpers import with_hummingbot_client_retry
 from condor.web.models import (
     AvailableControllersResponse,
     BotDetailResponse,
@@ -330,39 +332,40 @@ async def list_controller_configs(name: str, user: WebUser = Depends(get_current
     if not cm.has_server_access(user.id, name):
         raise HTTPException(status_code=403, detail="No access")
 
-    import asyncio
+    async def _fetch_controller_catalog(client):
+        types = await client.controllers.list_controllers()
+        configs = await client.controllers.list_controller_configs()
+        return types, configs
 
-    client = await cm.get_client(name)
+    try:
+        controller_types_raw, configs_raw = await with_hummingbot_client_retry(
+            cm,
+            name,
+            _fetch_controller_catalog,
+        )
+    except HTTPException as e:
+        logger.warning("Failed to list controllers/configs from '%s': %s", name, e.detail)
+        controller_types_raw, configs_raw = {}, []
 
-    # Fetch controller types and saved configs in parallel
-    async def _get_types():
-        try:
-            r = await client.controllers.list_controllers()
-            return {k: v for k, v in r.items() if isinstance(v, list)} if isinstance(r, dict) else {}
-        except Exception as e:
-            logger.warning("Failed to list controller types from '%s': %s", name, e)
-            return {}
+    controller_types = (
+        {k: v for k, v in controller_types_raw.items() if isinstance(v, list)}
+        if isinstance(controller_types_raw, dict)
+        else {}
+    )
 
-    async def _get_configs():
-        try:
-            r = await client.controllers.list_controller_configs()
-            if not isinstance(r, list):
-                return []
-            return [
-                ControllerConfigSummary(
-                    id=str(cfg.get("config_base_name") or cfg.get("id", "")),
-                    controller_name=cfg.get("controller_name", ""),
-                    controller_type=cfg.get("controller_type", ""),
-                    connector_name=cfg.get("connector_name", ""),
-                    trading_pair=cfg.get("trading_pair", ""),
-                )
-                for cfg in r if isinstance(cfg, dict)
-            ]
-        except Exception as e:
-            logger.warning("Failed to list controller configs from '%s': %s", name, e)
-            return []
-
-    controller_types, configs = await asyncio.gather(_get_types(), _get_configs())
+    configs = []
+    if isinstance(configs_raw, list):
+        configs = [
+            ControllerConfigSummary(
+                id=str(cfg.get("config_base_name") or cfg.get("id", "")),
+                controller_name=cfg.get("controller_name", ""),
+                controller_type=cfg.get("controller_type", ""),
+                connector_name=cfg.get("connector_name", ""),
+                trading_pair=cfg.get("trading_pair", ""),
+            )
+            for cfg in configs_raw
+            if isinstance(cfg, dict) and (cfg.get("id") or cfg.get("config_base_name"))
+        ]
 
     return AvailableControllersResponse(
         configs=configs,
@@ -381,9 +384,14 @@ async def get_controller_config(
     if not cm.has_server_access(user.id, name):
         raise HTTPException(status_code=403, detail="No access")
 
-    client = await cm.get_client(name)
     try:
-        result = await client.controllers.get_controller_config(config_id)
+        result = await with_hummingbot_client_retry(
+            cm,
+            name,
+            lambda c: c.controllers.get_controller_config(config_id),
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -435,9 +443,15 @@ async def update_controller_config(
     try:
         # Fetch existing config so we preserve controller_name/type/id
         existing = await client.controllers.get_controller_config(config_id)
-        if not isinstance(existing, dict):
-            raise HTTPException(status_code=404, detail="Config not found")
+    except aiohttp.ClientResponseError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail=f"Config '{config_id}' not found on hummingbot-api",
+        ) from exc
+    if not isinstance(existing, dict):
+        raise HTTPException(status_code=404, detail="Config not found")
 
+    try:
         if is_full_replace:
             # Full replacement: use parsed YAML as-is, only preserve identity fields
             merged = {**body}

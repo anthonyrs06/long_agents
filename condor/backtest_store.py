@@ -31,14 +31,31 @@ class BacktestStore:
     # -- public API --
 
     def save_result(self, server: str, task_id: str, result: dict[str, Any]) -> None:
-        # Write full result to individual file
-        self._write_file(task_id, {"server": server, **result})
+        existing = self.get_result(task_id) or {}
+        merged = {**existing, **result, "server": server, "task_id": task_id}
+        self._write_file(task_id, merged)
         # Update index with lightweight metadata
         self._index[task_id] = {
             "server": server,
-            "config": result.get("config", {}).get("id", ""),
+            "config": merged.get("config", {}).get("config", {}).get("id")
+            or merged.get("config", {}).get("id", ""),
         }
         self._persist_index()
+
+    def save_analysis(self, server: str, task_id: str, analysis: dict[str, Any]) -> dict[str, Any]:
+        """Persist AI analysis alongside a saved backtest task."""
+        existing = self.get_result(task_id) or {"task_id": task_id, "server": server}
+        existing["analysis"] = analysis
+        existing["server"] = server
+        existing["task_id"] = task_id
+        self._write_file(task_id, existing)
+        if task_id not in self._index:
+            self._index[task_id] = {
+                "server": server,
+                "config": existing.get("config", {}).get("config", {}).get("id", ""),
+            }
+            self._persist_index()
+        return existing
 
     def get_result(self, task_id: str) -> dict[str, Any] | None:
         if task_id not in self._index:

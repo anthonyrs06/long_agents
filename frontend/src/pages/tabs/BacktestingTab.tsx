@@ -12,20 +12,51 @@ import {
   Pin,
   PinOff,
   Play,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { IChartApi } from "lightweight-charts";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import { useServer } from "@/hooks/useServer";
 import { useTheme } from "@/hooks/useTheme";
-import { api } from "@/lib/api";
+import { api, type BacktestAnalysis } from "@/lib/api";
+import {
+  barrierToPositionPct,
+  formatTpSlHint,
+  positionPctToBarrier,
+} from "@/lib/tpSl";
+import {
+  extractTargetTrendOverlay,
+  hasTargetTrendFeatures,
+  targetTrendHasData,
+  type TargetTrendOverlay,
+} from "@/lib/targetTrend";
 
 // -- Helpers --
 
 function tsToSeconds(ts: number): number {
   return ts > 1e12 ? Math.floor(ts / 1000) : ts;
+}
+
+function snapToCandle(time: number, candleTimes: number[]): number {
+  if (candleTimes.length === 0) return time;
+  let lo = 0;
+  let hi = candleTimes.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candleTimes[mid] < time) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0) {
+    const diffLo = Math.abs(candleTimes[lo] - time);
+    const diffPrev = Math.abs(candleTimes[lo - 1] - time);
+    return diffPrev < diffLo ? candleTimes[lo - 1] : candleTimes[lo];
+  }
+  return candleTimes[lo];
 }
 
 function formatUsd(val: number) {
@@ -66,12 +97,22 @@ function tsToShortDate(ts: number): string {
   });
 }
 
-function dateToTs(dateStr: string): number {
-  return Math.floor(new Date(dateStr).getTime() / 1000);
+function dateToStartTs(dateStr: string): number {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return Math.floor(new Date(y, m - 1, d, 0, 0, 0, 0).getTime() / 1000);
+}
+
+function dateToEndTs(dateStr: string): number {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return Math.floor(new Date(y, m - 1, d, 23, 59, 59, 999).getTime() / 1000);
 }
 
 function toDateInputValue(ts: number): string {
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+  const d = new Date(ts * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 const RANGE_PRESETS: { label: string; days: number }[] = [
@@ -82,6 +123,99 @@ const RANGE_PRESETS: { label: string; days: number }[] = [
 ];
 
 const RESOLUTIONS = ["1m", "5m", "15m", "1h"] as const;
+const FEE_TYPES = ["maker", "taker"] as const;
+type FeeType = (typeof FEE_TYPES)[number];
+
+function parseFeePercent(value: string): number {
+  const parsed = parseFloat(value);
+  return Number.isFinite(parsed) ? parsed / 100 : 0;
+}
+
+function formatMetricPct(value: number): string {
+  return Number.isFinite(value) ? formatPct(value) : "\u2014";
+}
+
+function formatMetricUsd(value: number): string {
+  return Number.isFinite(value) ? formatUsd(value) : "\u2014";
+}
+
+function formatMetricFixed(value: number, digits: number): string {
+  return Number.isFinite(value) ? value.toFixed(digits) : "\u2014";
+}
+
+function resolveTradeCost(
+  makerFee: number,
+  takerFee: number,
+  entryFeeType: FeeType,
+  exitFeeType: FeeType,
+): number {
+  const entryRate = entryFeeType === "maker" ? makerFee : takerFee;
+  const exitRate = exitFeeType === "maker" ? makerFee : takerFee;
+  return (entryRate + exitRate) / 2;
+}
+
+const CLOSE_TYPE_BY_VALUE: Record<number, string> = {
+  1: "TIME_LIMIT",
+  2: "STOP_LOSS",
+  3: "TAKE_PROFIT",
+  4: "EXPIRED",
+  5: "EARLY_STOP",
+  6: "TRAILING_STOP",
+  7: "INSUFFICIENT_BALANCE",
+  8: "FAILED",
+  9: "COMPLETED",
+  10: "POSITION_HOLD",
+};
+
+function normalizeCloseType(value: unknown): string {
+  if (typeof value === "number") {
+    return CLOSE_TYPE_BY_VALUE[value] ?? String(value);
+  }
+  if (typeof value === "string") {
+    const cleaned = value.replace(/^CloseType\./, "").toUpperCase();
+    const asNum = Number(value);
+    if (Number.isFinite(asNum) && CLOSE_TYPE_BY_VALUE[asNum]) {
+      return CLOSE_TYPE_BY_VALUE[asNum];
+    }
+    return cleaned;
+  }
+  return String(value ?? "");
+}
+
+function resolveEntryNotionalQuote(
+  config: Record<string, unknown>,
+  entryPrice: number,
+  rawFilledQuote: number,
+  isClosed: boolean,
+): number {
+  const amount = numField(config.amount, 0);
+  if (amount > 0 && entryPrice > 0) {
+    return amount * entryPrice;
+  }
+  const totalQuote = numField(config.total_amount_quote, 0);
+  const maxPerSide = Math.max(numField(config.max_executors_per_side, 1), 1);
+  if (totalQuote > 0) {
+    return totalQuote / maxPerSide;
+  }
+  // Backtest simulator doubles filled_amount_quote at close (entry + exit volume).
+  if (rawFilledQuote > 0 && isClosed) {
+    return rawFilledQuote / 2;
+  }
+  return rawFilledQuote;
+}
+
+function numField(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function isSupportedResolution(value: string): value is (typeof RESOLUTIONS)[number] {
+  return (RESOLUTIONS as readonly string[]).includes(value);
+}
 
 const STATUS_STYLES: Record<string, { bg: string; text: string }> = {
   pending: { bg: "var(--color-yellow)", text: "#000" },
@@ -125,19 +259,19 @@ function executorLineStyle(
   ex: ExecutorData,
   LineStyle: { Solid: number; Dashed: number; Dotted: number },
 ): { color: string; lineWidth: number; lineStyle: number } {
-  const ct = ex.closeType?.toUpperCase() ?? "";
+  const ct = ex.closeType;
 
-  if (ct.includes("POSITION_HOLD")) {
+  if (ct === "POSITION_HOLD") {
     return {
       color: ex.side === "BUY" ? "#42a5f5" : "#ab47bc",
       lineWidth: 1,
       lineStyle: LineStyle.Dotted,
     };
   }
-  if (ct.includes("EARLY_STOP")) {
+  if (ct === "EARLY_STOP") {
     return { color: "#e0e0e0", lineWidth: 1, lineStyle: LineStyle.Dashed };
   }
-  if (ct.includes("STOP_LOSS")) {
+  if (ct === "STOP_LOSS") {
     return { color: "#ff6d00", lineWidth: 2, lineStyle: LineStyle.Solid };
   }
   const color = ex.netPnlQuote >= 0 ? "#26a69a" : "#ef5350";
@@ -146,13 +280,24 @@ function executorLineStyle(
 
 // -- Backtest Chart --
 
-function BacktestChart({ data }: { data: BacktestData }) {
+function BacktestChart({
+  data,
+  rsiLongThreshold,
+  rsiShortThreshold,
+}: {
+  data: BacktestData;
+  rsiLongThreshold?: number;
+  rsiShortThreshold?: number;
+}) {
   const priceRef = useRef<HTMLDivElement>(null);
+  const rsiRef = useRef<HTMLDivElement>(null);
   const pnlRef = useRef<HTMLDivElement>(null);
   const posRef = useRef<HTMLDivElement>(null);
   const chartsRef = useRef<IChartApi[]>([]);
   const { theme } = useTheme();
 
+  const hasRsi = data.rsiSeries.length > 0;
+  const hasTargetTrend = targetTrendHasData(data.targetTrend);
   const hasPositionHeld = data.positionHeldTimeseries.length > 0;
   const hasPnl = data.pnlTimeseries.length > 0 || data.executors.length > 0;
 
@@ -185,11 +330,15 @@ function BacktestChart({ data }: { data: BacktestData }) {
 
       const containerWidth = priceRef.current.clientWidth;
 
+      const priceHeight = hasRsi
+        ? (hasPositionHeld ? 300 : hasPnl ? 320 : 360)
+        : (hasPositionHeld ? 350 : hasPnl ? 380 : 450);
+
       // Row 1: Price + Executors
       const priceChart = mod.createChart(priceRef.current, {
         ...chartOptions(isDark),
         width: containerWidth,
-        height: hasPositionHeld ? 350 : hasPnl ? 380 : 450,
+        height: priceHeight,
       });
       chartsRef.current.push(priceChart);
 
@@ -206,6 +355,85 @@ function BacktestChart({ data }: { data: BacktestData }) {
         time: ts(c.time),
         open: c.open, high: c.high, low: c.low, close: c.close,
       })));
+
+      const addOverlayLine = (
+        points: { time: number; value: number }[],
+        color: string,
+        lineWidth: 1 | 2 = 1,
+        lineStyle: number = mod.LineStyle.Solid,
+      ) => {
+        if (points.length === 0) return;
+        const series = priceChart.addSeries(mod.LineSeries, {
+          color,
+          lineWidth,
+          lineStyle,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        series.setData(
+          points
+            .filter((p) => typeof p.value === "number" && !Number.isNaN(p.value))
+            .map((p) => ({ time: ts(p.time), value: p.value })),
+        );
+      };
+
+      if (hasTargetTrend) {
+        const tt = data.targetTrend;
+        addOverlayLine(tt.trendUpBand, "rgba(38,166,154,0.85)", 2);
+        addOverlayLine(tt.trendDnBand, "rgba(239,83,80,0.85)", 2);
+      }
+
+      const candleTimes = data.candles.map((c) => tsToSeconds(c.time)).sort((a, b) => a - b);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const tradeMarkers: any[] = [];
+      for (const ex of data.executors) {
+        if (!ex.timestamp || ex.filledAmountQuote <= 0 || ex.entryPrice <= 0) continue;
+        const isBuy = ex.side === "BUY";
+        const entryT = snapToCandle(tsToSeconds(ex.timestamp), candleTimes);
+        tradeMarkers.push({
+          time: ts(entryT),
+          position: isBuy ? "belowBar" : "aboveBar",
+          shape: isBuy ? "arrowUp" : "arrowDown",
+          color: isBuy ? "#26a69a" : "#ef5350",
+          text: isBuy ? "L" : "S",
+        });
+        if (ex.closeTimestamp > 0) {
+          const exitT = snapToCandle(tsToSeconds(ex.closeTimestamp), candleTimes);
+          const ct = ex.closeType;
+          const closeLabel = CLOSE_TYPE_LABELS[ct]?.label ?? ct.slice(0, 2);
+          tradeMarkers.push({
+            time: ts(exitT),
+            position: isBuy ? "aboveBar" : "belowBar",
+            shape: "circle",
+            color: ex.netPnlQuote >= 0 ? "#26a69a" : "#ef5350",
+            text: closeLabel,
+          });
+        }
+      }
+      if (hasTargetTrend) {
+        for (const sig of data.targetTrend.signals) {
+          const sigT = snapToCandle(tsToSeconds(sig.time), candleTimes);
+          tradeMarkers.push({
+            time: ts(sigT),
+            position: sig.direction === "up" ? "belowBar" : "aboveBar",
+            shape: sig.direction === "up" ? "arrowUp" : "arrowDown",
+            color: sig.direction === "up" ? "#00bcd4" : "#e040fb",
+            text: sig.direction === "up" ? "TT▲" : "TT▼",
+          });
+        }
+      }
+      if (tradeMarkers.length > 0) {
+        tradeMarkers.sort((a: { time: number }, b: { time: number }) => a.time - b.time);
+        try {
+          mod.createSeriesMarkers(candleSeries, tradeMarkers);
+        } catch {
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (candleSeries as any).setMarkers(tradeMarkers);
+          } catch { /* markers not supported */ }
+        }
+      }
 
       // Executor overlays
       for (const ex of data.executors) {
@@ -247,7 +475,62 @@ function BacktestChart({ data }: { data: BacktestData }) {
 
       priceChart.timeScale().fitContent();
 
-      // Row 2: Cumulative PnL
+      // Row 2: RSI
+      let rsiChart: IChartApi | undefined;
+      if (hasRsi && rsiRef.current) {
+        rsiChart = mod.createChart(rsiRef.current, {
+          ...chartOptions(isDark),
+          width: containerWidth,
+          height: 120,
+        });
+        chartsRef.current.push(rsiChart);
+
+        const rsiSeries = rsiChart.addSeries(mod.LineSeries, {
+          color: "#42a5f5",
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          crosshairMarkerVisible: false,
+          autoscaleInfoProvider: () => ({
+            priceRange: { minValue: 0, maxValue: 100 },
+          }),
+        });
+        rsiSeries.setData(
+          data.rsiSeries
+            .filter((p) => typeof p.value === "number" && !Number.isNaN(p.value))
+            .map((p) => ({ time: ts(p.time), value: p.value })),
+        );
+
+        const rsiStart = ts(data.rsiSeries[0].time);
+        const rsiEnd = ts(data.rsiSeries[data.rsiSeries.length - 1].time);
+        const thresholdLine = (value: number, color: string) => {
+          const line = rsiChart!.addSeries(mod.LineSeries, {
+            color,
+            lineWidth: 1,
+            lineStyle: mod.LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+            autoscaleInfoProvider: () => ({
+              priceRange: { minValue: 0, maxValue: 100 },
+            }),
+          });
+          line.setData([
+            { time: rsiStart, value },
+            { time: rsiEnd, value },
+          ]);
+        };
+        if (rsiLongThreshold != null) {
+          thresholdLine(rsiLongThreshold, "rgba(38,166,154,0.55)");
+        }
+        if (rsiShortThreshold != null) {
+          thresholdLine(rsiShortThreshold, "rgba(239,83,80,0.55)");
+        }
+
+        rsiChart.timeScale().fitContent();
+      }
+
+      // Row 3: Cumulative PnL
       let pnlChart: IChartApi | undefined;
       if (hasPnl && pnlRef.current) {
         pnlChart = mod.createChart(pnlRef.current, {
@@ -289,7 +572,7 @@ function BacktestChart({ data }: { data: BacktestData }) {
           }
         } else {
           const closed = data.executors
-            .filter((e) => e.closeTimestamp && e.filledAmountQuote > 0 && !e.closeType?.toUpperCase().includes("POSITION_HOLD"))
+            .filter((e) => e.closeTimestamp && e.filledAmountQuote > 0 && e.closeType !== "POSITION_HOLD")
             .sort((a, b) => a.closeTimestamp - b.closeTimestamp);
           if (closed.length > 0) {
             const series = pnlChart.addSeries(mod.AreaSeries, {
@@ -308,7 +591,7 @@ function BacktestChart({ data }: { data: BacktestData }) {
         pnlChart.timeScale().fitContent();
       }
 
-      // Row 3: Position Held
+      // Row 4: Position Held
       let posChart: IChartApi | undefined;
       if (hasPositionHeld && posRef.current) {
         posChart = mod.createChart(posRef.current, {
@@ -396,7 +679,7 @@ function BacktestChart({ data }: { data: BacktestData }) {
       }
       chartsRef.current = [];
     };
-  }, [data, theme, hasPnl, hasPositionHeld]);
+  }, [data, theme, hasPnl, hasPositionHeld, hasRsi, hasTargetTrend, rsiLongThreshold, rsiShortThreshold]);
 
   return (
     <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-4 space-y-0">
@@ -408,16 +691,65 @@ function BacktestChart({ data }: { data: BacktestData }) {
           </h4>
           <span className="text-[10px] text-[var(--color-text-muted)] opacity-60">USD</span>
         </div>
-        {data.pnlTimeseries.length > 0 && (
-          <div className="flex gap-3 text-[10px]">
-            <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#ffd54f]" /> Total PnL</span>
-            <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#26a69a]" /> Executor</span>
-            <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#42a5f5]" /> Position</span>
-            <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#ab47bc]" /> Unrealized</span>
-          </div>
-        )}
+        <div className="flex flex-wrap gap-3 text-[10px]">
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-0 h-0 border-l-[4px] border-r-[4px] border-b-[6px] border-l-transparent border-r-transparent border-b-[#26a69a]" />
+            Long entry
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-0 h-0 border-l-[4px] border-r-[4px] border-t-[6px] border-l-transparent border-r-transparent border-t-[#ef5350]" />
+            Short entry
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#78909c]" />
+            Exit
+          </span>
+          {hasTargetTrend && (
+            <>
+              <span className="flex items-center gap-1">
+                <span className="inline-block w-3 h-0.5 bg-[#26a69a]" />
+                TT bull band
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="inline-block w-3 h-0.5 bg-[#ef5350]" />
+                TT bear band
+              </span>
+              <span className="flex items-center gap-1 text-[#00bcd4]">TT▲/▼ signal</span>
+            </>
+          )}
+        </div>
       </div>
       <div ref={priceRef} />
+
+      {/* RSI chart */}
+      {hasRsi && (
+        <>
+          <div className="pt-2 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
+                {data.rsiLabel || "RSI"}
+              </span>
+              {(rsiLongThreshold != null || rsiShortThreshold != null) && (
+                <span className="text-[10px] text-[var(--color-text-muted)] opacity-60">
+                  {rsiLongThreshold != null && `long ${rsiLongThreshold}`}
+                  {rsiLongThreshold != null && rsiShortThreshold != null && " · "}
+                  {rsiShortThreshold != null && `short ${rsiShortThreshold}`}
+                </span>
+              )}
+            </div>
+            <div className="flex gap-3 text-[10px] text-[var(--color-text-muted)]">
+              <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#42a5f5]" /> RSI</span>
+              {rsiLongThreshold != null && (
+                <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#26a69a]/55 border-dashed" /> Long</span>
+              )}
+              {rsiShortThreshold != null && (
+                <span className="flex items-center gap-1"><span className="inline-block w-3 h-0.5 bg-[#ef5350]/55 border-dashed" /> Short</span>
+              )}
+            </div>
+          </div>
+          <div ref={rsiRef} />
+        </>
+      )}
 
       {/* PnL chart */}
       {hasPnl && (
@@ -478,10 +810,25 @@ export function BacktestingTab() {
 
   // Form state
   const [configId, setConfigId] = useState("");
-  const [resolution, setResolution] = useState<string>("1m");
-  const [tradeCost, setTradeCost] = useState("0.0002");
+  const [signalInterval, setSignalInterval] = useState<string>("15m");
+  const [simulationResolution, setSimulationResolution] = useState<string>("1m");
+  const [makerFee, setMakerFee] = useState("0.01");
+  const [takerFee, setTakerFee] = useState("0.045");
+  const [entryFeeType, setEntryFeeType] = useState<FeeType>("taker");
+  const [exitFeeType, setExitFeeType] = useState<FeeType>("taker");
+  const [rsiLength, setRsiLength] = useState(14);
+  const [rsiLongThreshold, setRsiLongThreshold] = useState(20);
+  const [rsiShortThreshold, setRsiShortThreshold] = useState(70);
+  const [ttEnabled, setTtEnabled] = useState(true);
+  const [ttLength, setTtLength] = useState(10);
+  const [ttSignalMode, setTtSignalMode] = useState<"flip" | "state" | "off">("state");
+  const [ttRequireRsi, setTtRequireRsi] = useState(true);
+  const [leverage, setLeverage] = useState(5);
+  const [marginQuote, setMarginQuote] = useState(1000);
+  const [stopLossPct, setStopLossPct] = useState(10);
+  const [takeProfitPct, setTakeProfitPct] = useState(10);
   const [startDate, setStartDate] = useState(() =>
-    toDateInputValue(Math.floor(Date.now() / 1000) - 7 * 86400),
+    toDateInputValue(Math.floor(Date.now() / 1000) - 30 * 86400),
   );
   const [endDate, setEndDate] = useState(() =>
     toDateInputValue(Math.floor(Date.now() / 1000)),
@@ -489,15 +836,22 @@ export function BacktestingTab() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [configDropdownOpen, setConfigDropdownOpen] = useState(false);
   const [configSearch, setConfigSearch] = useState("");
-  const [activePreset, setActivePreset] = useState<string | null>("1W");
+  const [activePreset, setActivePreset] = useState<string | null>("1M");
   const [pinnedTaskId, setPinnedTaskId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const loadedStrategyConfigId = useRef<string | null>(null);
 
   // Available configs
   const { data: configsData } = useQuery({
     queryKey: ["available-configs", server],
     queryFn: () => api.getAvailableConfigs(server!),
     enabled: !!server,
+  });
+
+  const { data: configDetail, isLoading: configDetailLoading } = useQuery({
+    queryKey: ["config-detail", server, configId],
+    queryFn: () => api.getConfigDetail(server!, configId),
+    enabled: !!server && !!configId,
   });
 
   // Task list
@@ -546,20 +900,170 @@ export function BacktestingTab() {
     }
   }, [toast]);
 
+  // Auto-select default config when list loads
+  useEffect(() => {
+    if (configId || !configsData?.configs.length) return;
+    const preferred = configsData.configs.find((c) => c.id === "hl_btc_rsi_70_20");
+    setConfigId(preferred?.id ?? configsData.configs[0].id);
+  }, [configsData, configId]);
+
+  // Populate strategy settings once per config selection (avoid refetch wiping edits).
+  useEffect(() => {
+    if (!configId || !configDetail?.config) return;
+    if (loadedStrategyConfigId.current === configId) return;
+    loadedStrategyConfigId.current = configId;
+    const cfg = configDetail.config;
+    const interval = String(cfg.interval ?? "15m");
+    if (isSupportedResolution(interval)) {
+      setSignalInterval(interval);
+    }
+    const savedSimResolution = String(cfg.backtesting_resolution ?? "1m");
+    if (isSupportedResolution(savedSimResolution)) {
+      setSimulationResolution(savedSimResolution);
+    }
+    if (cfg.rsi_length !== undefined) {
+      setRsiLength(numField(cfg.rsi_length, 14));
+    }
+    if (cfg.rsi_long_threshold !== undefined) {
+      setRsiLongThreshold(numField(cfg.rsi_long_threshold, 20));
+    }
+    if (cfg.rsi_short_threshold !== undefined) {
+      setRsiShortThreshold(numField(cfg.rsi_short_threshold, 70));
+    }
+    if (cfg.tt_enabled !== undefined) {
+      setTtEnabled(cfg.tt_enabled === true || cfg.tt_enabled === "true");
+    }
+    if (cfg.tt_length !== undefined) {
+      setTtLength(numField(cfg.tt_length, 10));
+    }
+    if (cfg.tt_signal_mode === "flip" || cfg.tt_signal_mode === "state" || cfg.tt_signal_mode === "off") {
+      setTtSignalMode(cfg.tt_signal_mode);
+    }
+    if (cfg.tt_require_rsi !== undefined) {
+      setTtRequireRsi(cfg.tt_require_rsi === true || cfg.tt_require_rsi === "true");
+    }
+    const cfgLeverage = numField(cfg.leverage, 5);
+    if (cfg.leverage !== undefined) {
+      setLeverage(cfgLeverage);
+    }
+    if (cfg.total_amount_quote !== undefined) {
+      const notional = numField(cfg.total_amount_quote, 1000);
+      setMarginQuote(notional / Math.max(cfgLeverage, 1));
+    }
+    if (cfg.stop_loss !== undefined) {
+      setStopLossPct(barrierToPositionPct(numField(cfg.stop_loss, 0.03), cfgLeverage));
+    }
+    if (cfg.take_profit !== undefined) {
+      setTakeProfitPct(barrierToPositionPct(numField(cfg.take_profit, 0.02), cfgLeverage));
+    }
+  }, [configId, configDetail]);
+
+  const isDirectionalConfig =
+    configDetail?.controller_type === "directional_trading" ||
+    configDetail?.controller_name === "rsi_v1";
+
+  const buildConfigOverrides = useCallback(() => {
+    const overrides: Record<string, unknown> = {
+      interval: signalInterval,
+    };
+    if (configDetail?.controller_name === "rsi_v1") {
+      overrides.rsi_length = rsiLength;
+      overrides.rsi_long_threshold = rsiLongThreshold;
+      overrides.rsi_short_threshold = rsiShortThreshold;
+      overrides.tt_enabled = ttEnabled;
+      overrides.tt_length = ttLength;
+      overrides.tt_signal_mode = ttSignalMode;
+      overrides.tt_require_rsi = ttRequireRsi;
+    }
+    if (isDirectionalConfig) {
+      overrides.leverage = leverage;
+      overrides.total_amount_quote = marginQuote * Math.max(leverage, 1);
+      overrides.stop_loss = positionPctToBarrier(stopLossPct, leverage);
+      overrides.take_profit = positionPctToBarrier(takeProfitPct, leverage);
+    }
+    return overrides;
+  }, [
+    signalInterval,
+    rsiLength,
+    rsiLongThreshold,
+    rsiShortThreshold,
+    ttEnabled,
+    ttLength,
+    ttSignalMode,
+    ttRequireRsi,
+    leverage,
+    marginQuote,
+    stopLossPct,
+    takeProfitPct,
+    configDetail?.controller_name,
+    isDirectionalConfig,
+  ]);
+
+  const buildSavedConfigPatch = useCallback(() => ({
+    ...buildConfigOverrides(),
+    backtesting_resolution: simulationResolution,
+  }), [buildConfigOverrides, simulationResolution]);
+
+  const parsedMakerFee = parseFeePercent(makerFee);
+  const parsedTakerFee = parseFeePercent(takerFee);
+  const effectiveTradeCost = resolveTradeCost(
+    parsedMakerFee,
+    parsedTakerFee,
+    entryFeeType,
+    exitFeeType,
+  );
+  const entryFeeRate = entryFeeType === "maker" ? parsedMakerFee : parsedTakerFee;
+  const exitFeeRate = exitFeeType === "maker" ? parsedMakerFee : parsedTakerFee;
+  const roundTripFeePct = (entryFeeRate + exitFeeRate) * 100;
+  const makerFeePctLabel = parseFloat(makerFee || "0");
+  const takerFeePctLabel = parseFloat(takerFee || "0");
+  const entryFeePctLabel = entryFeeType === "maker" ? makerFeePctLabel : takerFeePctLabel;
+  const exitFeePctLabel = exitFeeType === "maker" ? makerFeePctLabel : takerFeePctLabel;
+  const positionNotionalQuote = marginQuote * Math.max(leverage, 1);
+
   // Submit mutation
   const submitMutation = useMutation({
     mutationFn: () =>
       api.submitBacktest(server!, {
         config_id: configId,
-        start_time: dateToTs(startDate),
-        end_time: dateToTs(endDate),
-        backtesting_resolution: resolution,
-        trade_cost: parseFloat(tradeCost),
+        start_time: dateToStartTs(startDate),
+        end_time: dateToEndTs(endDate),
+        backtesting_resolution: simulationResolution,
+        trade_cost: effectiveTradeCost,
+        maker_fee: parsedMakerFee,
+        taker_fee: parsedTakerFee,
+        entry_fee_type: entryFeeType,
+        exit_fee_type: exitFeeType,
+        config_overrides: buildConfigOverrides(),
       }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["backtest-tasks", server] });
       if (data.task_id) setSelectedTaskId(data.task_id);
       setToast("Backtest submitted successfully");
+    },
+  });
+
+  const saveSettingsMutation = useMutation({
+    mutationFn: () =>
+      api.updateConfig(server!, configId, buildSavedConfigPatch()),
+    onSuccess: () => {
+      loadedStrategyConfigId.current = null;
+      queryClient.invalidateQueries({ queryKey: ["available-configs", server] });
+      queryClient.invalidateQueries({ queryKey: ["config-detail", server, configId] });
+      setToast("Settings saved for future runs");
+    },
+  });
+
+  const analyzeMutation = useMutation({
+    mutationFn: ({ force = false }: { force?: boolean } = {}) =>
+      api.analyzeBacktest(server!, selectedTaskId!, {
+        pinned_task_id:
+          pinnedTaskId && pinnedTaskId !== selectedTaskId ? pinnedTaskId : undefined,
+        force,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["backtest-task", server, selectedTaskId] });
+      setToast("AI analysis complete");
     },
   });
 
@@ -606,7 +1110,8 @@ export function BacktestingTab() {
       configId: String(innerConfig.id ?? config.config_id ?? ""),
       tradingPair: String(innerConfig.trading_pair ?? config.trading_pair ?? ""),
       connector: String(innerConfig.connector_name ?? config.connector_name ?? ""),
-      resolution: String(config.backtesting_resolution ?? ""),
+      signalInterval: String(innerConfig.interval ?? config.interval ?? ""),
+      simulationResolution: String(config.backtesting_resolution ?? ""),
       startTime: (config.start_time as number) ?? 0,
       endTime: (config.end_time as number) ?? 0,
     };
@@ -639,9 +1144,13 @@ export function BacktestingTab() {
   // Reason why button is disabled
   const disabledReason = !configId
     ? "Select a controller config first"
-    : submitMutation.isPending
-      ? "Backtest is being submitted..."
-      : null;
+    : configDetailLoading
+      ? "Loading config settings..."
+      : configId && !configDetail
+        ? "Loading config settings..."
+        : submitMutation.isPending
+          ? "Backtest is being submitted..."
+          : null;
 
   return (
     <div className="space-y-5">
@@ -776,18 +1285,21 @@ export function BacktestingTab() {
               </div>
             </div>
 
-            {/* Resolution */}
+            {/* Signal interval (RSI + Target Trend candles) */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
-                Resolution
+                Signal Interval
               </label>
+              <p className="mb-1.5 text-[10px] text-[var(--color-text-muted)]">
+                Candle size for RSI and Target Trend signals (saved with config)
+              </p>
               <div className="flex rounded-md border border-[var(--color-border)] overflow-hidden w-fit">
                 {RESOLUTIONS.map((r) => (
                   <button
-                    key={r}
-                    onClick={() => setResolution(r)}
+                    key={`signal-${r}`}
+                    onClick={() => setSignalInterval(r)}
                     className={`px-3 py-2 text-xs font-medium transition-colors ${
-                      resolution === r
+                      signalInterval === r
                         ? "bg-[var(--color-primary)] text-white"
                         : "bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
                     }`}
@@ -798,29 +1310,103 @@ export function BacktestingTab() {
               </div>
             </div>
 
-            {/* Trade Cost */}
+            {/* Simulation resolution (TP/SL price checks) */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
-                Trade Cost
+                Simulation Resolution
               </label>
-              <div className="flex items-center gap-1">
-                <input
-                  type="number"
-                  step="0.0001"
-                  min="0"
-                  value={tradeCost}
-                  onChange={(e) => setTradeCost(e.target.value)}
-                  className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
-                />
-                <span className="text-xs text-[var(--color-text-muted)]">
-                  ({(parseFloat(tradeCost || "0") * 100).toFixed(2)}%)
-                </span>
+              <p className="mb-1.5 text-[10px] text-[var(--color-text-muted)]">
+                Finer candles for TP/SL and fill simulation (independent of RSI interval)
+              </p>
+              <div className="flex rounded-md border border-[var(--color-border)] overflow-hidden w-fit">
+                {RESOLUTIONS.map((r) => (
+                  <button
+                    key={`sim-${r}`}
+                    onClick={() => setSimulationResolution(r)}
+                    className={`px-3 py-2 text-xs font-medium transition-colors ${
+                      simulationResolution === r
+                        ? "bg-[var(--color-primary)] text-white"
+                        : "bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
               </div>
+            </div>
+
+            {/* Trading fees */}
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
+                Trading Fees
+              </label>
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Maker %</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={makerFee}
+                      onChange={(e) => setMakerFee(e.target.value)}
+                      className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                    />
+                    <span className="text-xs text-[var(--color-text-muted)]">%</span>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Taker %</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={takerFee}
+                      onChange={(e) => setTakerFee(e.target.value)}
+                      className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                    />
+                    <span className="text-xs text-[var(--color-text-muted)]">%</span>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Entry</label>
+                  <select
+                    value={entryFeeType}
+                    onChange={(e) => setEntryFeeType(e.target.value as FeeType)}
+                    className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm focus:border-[var(--color-primary)] focus:outline-none"
+                  >
+                    {FEE_TYPES.map((feeType) => (
+                      <option key={`entry-${feeType}`} value={feeType}>
+                        {feeType}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Exit</label>
+                  <select
+                    value={exitFeeType}
+                    onChange={(e) => setExitFeeType(e.target.value as FeeType)}
+                    className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm focus:border-[var(--color-primary)] focus:outline-none"
+                  >
+                    {FEE_TYPES.map((feeType) => (
+                      <option key={`exit-${feeType}`} value={feeType}>
+                        {feeType}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="mt-1.5 text-[10px] text-[var(--color-text-muted)]">
+                Round-trip {roundTripFeePct.toFixed(3)}%
+                {" "}(entry {entryFeePctLabel}% + exit {exitFeePctLabel}%)
+              </p>
             </div>
           </div>
 
           {/* Right: Run button */}
-          <div className="relative group lg:shrink-0">
+          <div className="relative group lg:shrink-0 flex flex-col gap-2">
             <button
               onClick={() => submitMutation.mutate()}
               disabled={!!disabledReason}
@@ -833,6 +1419,15 @@ export function BacktestingTab() {
               )}
               Run Backtest
             </button>
+            {isDirectionalConfig && (
+              <button
+                onClick={() => saveSettingsMutation.mutate()}
+                disabled={!configId || saveSettingsMutation.isPending}
+                className="rounded-lg border border-[var(--color-border)] px-6 py-2 text-sm font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-hover)] disabled:opacity-40"
+              >
+                {saveSettingsMutation.isPending ? "Saving..." : "Save Settings"}
+              </button>
+            )}
             {/* Tooltip on disabled */}
             {disabledReason && (
               <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:block">
@@ -849,7 +1444,188 @@ export function BacktestingTab() {
             )}
           </div>
         </div>
+
+        {isDirectionalConfig && (
+          <div className="mt-4 border-t border-[var(--color-border)] pt-4">
+            <label className="mb-3 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
+              Strategy Settings
+            </label>
+            <div className="flex flex-wrap gap-4">
+              {configDetail?.controller_name === "rsi_v1" && (
+                <>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                      RSI Period
+                    </label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={100}
+                      value={rsiLength}
+                      onChange={(e) => setRsiLength(Number(e.target.value))}
+                      className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                      Long below
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={rsiLongThreshold}
+                      onChange={(e) => setRsiLongThreshold(Number(e.target.value))}
+                      className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                      Short above
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={rsiShortThreshold}
+                      onChange={(e) => setRsiShortThreshold(Number(e.target.value))}
+                      className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                    />
+                  </div>
+                  <div className="w-full border-t border-[var(--color-border)] pt-3 mt-1">
+                    <p className="mb-2 text-[10px] font-medium uppercase tracking-wide text-[var(--color-text-muted)]">
+                      Target Trend (Big Beluga)
+                    </p>
+                    <div className="flex flex-wrap gap-4">
+                      <label className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
+                        <input
+                          type="checkbox"
+                          checked={ttEnabled}
+                          onChange={(e) => setTtEnabled(e.target.checked)}
+                          className="rounded border-[var(--color-border)]"
+                        />
+                        Enable Target Trend
+                      </label>
+                      <div>
+                        <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                          Trend length
+                        </label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={200}
+                          value={ttLength}
+                          onChange={(e) => setTtLength(Number(e.target.value))}
+                          disabled={!ttEnabled}
+                          className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none disabled:opacity-50"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                          Signal mode
+                        </label>
+                        <select
+                          value={ttSignalMode}
+                          onChange={(e) => setTtSignalMode(e.target.value as "flip" | "state" | "off")}
+                          disabled={!ttEnabled}
+                          className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm focus:border-[var(--color-primary)] focus:outline-none disabled:opacity-50"
+                        >
+                          <option value="flip">Flip (triangles)</option>
+                          <option value="state">State (trend regime)</option>
+                          <option value="off">Off (RSI only)</option>
+                        </select>
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
+                        <input
+                          type="checkbox"
+                          checked={ttRequireRsi}
+                          onChange={(e) => setTtRequireRsi(e.target.checked)}
+                          disabled={!ttEnabled || ttSignalMode === "off"}
+                          className="rounded border-[var(--color-border)] disabled:opacity-50"
+                        />
+                        Require RSI confluence
+                      </label>
+                    </div>
+                    <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">
+                      Flip: enter on TT▲/▼ · State: enter when RSI threshold + bullish/bearish trend · Exits use TP/SL below
+                    </p>
+                  </div>
+                </>
+              )}
+              <div>
+                <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                  Stop Loss % (margin)
+                </label>
+                <input
+                  type="number"
+                  min={0.01}
+                  max={1000}
+                  step={0.01}
+                  value={stopLossPct}
+                  onChange={(e) => setStopLossPct(Number(e.target.value))}
+                  className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                />
+                <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
+                  {formatTpSlHint(stopLossPct, leverage, marginQuote)}
+                </p>
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                  Take Profit % (margin)
+                </label>
+                <input
+                  type="number"
+                  min={0.01}
+                  max={1000}
+                  step={0.01}
+                  value={takeProfitPct}
+                  onChange={(e) => setTakeProfitPct(Number(e.target.value))}
+                  className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                />
+                <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
+                  {formatTpSlHint(takeProfitPct, leverage, marginQuote)}
+                </p>
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                  Leverage
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={125}
+                  step={1}
+                  value={leverage}
+                  onChange={(e) => setLeverage(Number(e.target.value))}
+                  className="w-24 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                  Margin (USD)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={marginQuote}
+                  onChange={(e) => setMarginQuote(Number(e.target.value))}
+                  className="w-28 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-sm tabular-nums focus:border-[var(--color-primary)] focus:outline-none"
+                />
+                <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
+                  Position size {formatUsd(positionNotionalQuote)} ({formatUsd(marginQuote)} × {leverage}x)
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {saveSettingsMutation.isError && (
+        <div className="rounded-lg border border-[var(--color-red)]/30 bg-[var(--color-red)]/10 px-3 py-2 text-xs text-[var(--color-red)]">
+          {(saveSettingsMutation.error as Error).message}
+        </div>
+      )}
 
       {submitMutation.isError && (
         <div className="rounded-lg border border-[var(--color-red)]/30 bg-[var(--color-red)]/10 px-3 py-2 text-xs text-[var(--color-red)]">
@@ -893,7 +1669,9 @@ export function BacktestingTab() {
               const r = (task as any).result;
               if (r) {
                 const metrics = (r.results && typeof r.results === "object") ? r.results : r;
-                quickPnl = metrics?.net_pnl_quote ?? metrics?.net_pnl ?? null;
+                quickPnl = typeof metrics?.net_pnl_quote === "number"
+                  ? metrics.net_pnl_quote
+                  : null;
               }
             }
 
@@ -929,15 +1707,21 @@ export function BacktestingTab() {
                   </div>
 
                   {/* Row 2: Details line */}
-                  {(taskInfo.tradingPair || taskInfo.resolution || taskInfo.startTime > 0) && (
+                  {(taskInfo.tradingPair || taskInfo.signalInterval || taskInfo.simulationResolution || taskInfo.startTime > 0) && (
                     <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[var(--color-text-muted)]">
                       {taskInfo.tradingPair && (
                         <span className="font-medium">{taskInfo.tradingPair}</span>
                       )}
-                      {taskInfo.resolution && (
+                      {taskInfo.signalInterval && (
                         <>
                           <span>&middot;</span>
-                          <span>{taskInfo.resolution}</span>
+                          <span>RSI {taskInfo.signalInterval}</span>
+                        </>
+                      )}
+                      {taskInfo.simulationResolution && (
+                        <>
+                          <span>&middot;</span>
+                          <span>sim {taskInfo.simulationResolution}</span>
                         </>
                       )}
                       {taskInfo.startTime > 0 && taskInfo.endTime > 0 && (
@@ -1022,6 +1806,16 @@ export function BacktestingTab() {
                 taskConfig={selectedTask?.config as Record<string, unknown> | undefined}
                 pinnedData={pinnedProcessed}
                 pinnedConfig={pinnedTask?.config as Record<string, unknown> | undefined}
+                analysis={selectedTask?.analysis as BacktestAnalysis | undefined}
+                onAnalyze={(force) => analyzeMutation.mutate({ force })}
+                isAnalyzing={analyzeMutation.isPending}
+                analyzeError={
+                  analyzeMutation.error instanceof Error
+                    ? analyzeMutation.error.message
+                    : analyzeMutation.error
+                      ? String(analyzeMutation.error)
+                      : null
+                }
               />
             ) : rawTaskResults ? (
               <div className="space-y-4">
@@ -1060,7 +1854,7 @@ export function BacktestingTab() {
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--color-primary)]/10 text-xs font-semibold text-[var(--color-primary)]">2</span>
-                  <span>Choose a time range and resolution</span>
+                  <span>Choose a time range and simulation resolution</span>
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--color-primary)]/10 text-xs font-semibold text-[var(--color-primary)]">3</span>
@@ -1113,6 +1907,11 @@ interface PositionHeldPoint {
   unrealizedPnl: number;
 }
 
+interface RsiPoint {
+  time: number;
+  value: number;
+}
+
 interface BacktestData {
   netPnlQuote: number;
   netPnlPct: number;
@@ -1127,10 +1926,66 @@ interface BacktestData {
   totalFees: number;
   closeTypes: Record<string, number>;
   candles: CandleData[];
+  rsiSeries: RsiPoint[];
+  rsiLabel: string;
+  targetTrend: TargetTrendOverlay;
   pnlTimeseries: PnlTimeseriesPoint[];
   positionHeldTimeseries: PositionHeldPoint[];
   executors: ExecutorData[];
   raw: Record<string, unknown>;
+}
+
+function findRsiColumnKey(obj: Record<string, unknown>): string | null {
+  for (const key of Object.keys(obj)) {
+    if (/^RSI_\d+$/.test(key)) return key;
+  }
+  return null;
+}
+
+function extractRsiSeries(features: unknown): { series: RsiPoint[]; label: string } {
+  if (!features) return { series: [], label: "" };
+
+  if (Array.isArray(features) && features.length > 0) {
+    const rsiKey = findRsiColumnKey(features[0] as Record<string, unknown>);
+    if (!rsiKey) return { series: [], label: "" };
+    const series = features
+      .map((row: Record<string, unknown>) => ({
+        time: row.timestamp as number,
+        value: row[rsiKey] as number,
+      }))
+      .filter((p) => p.time != null && typeof p.value === "number" && !Number.isNaN(p.value));
+    return { series, label: rsiKey };
+  }
+
+  if (typeof features === "object" && features !== null && "timestamp" in features) {
+    const feat = features as Record<string, unknown>;
+    const rsiKey = findRsiColumnKey(feat);
+    if (!rsiKey) return { series: [], label: "" };
+
+    const tsObj = feat.timestamp;
+    const rsiObj = feat[rsiKey];
+
+    if (Array.isArray(tsObj)) {
+      const timestamps = tsObj as number[];
+      const values = rsiObj as number[];
+      const series = timestamps
+        .map((t, i) => ({ time: t, value: values[i] }))
+        .filter((p) => typeof p.value === "number" && !Number.isNaN(p.value));
+      return { series, label: rsiKey };
+    }
+
+    if (typeof tsObj === "object" && tsObj !== null) {
+      const tsRecord = tsObj as Record<string, number>;
+      const rsiRecord = (rsiObj ?? {}) as Record<string, number>;
+      const keys = Object.keys(tsRecord).sort((a, b) => Number(a) - Number(b));
+      const series = keys
+        .map((k) => ({ time: tsRecord[k], value: rsiRecord[k] }))
+        .filter((p) => typeof p.value === "number" && !Number.isNaN(p.value));
+      return { series, label: rsiKey };
+    }
+  }
+
+  return { series: [], label: "" };
 }
 
 // -- Results Extraction --
@@ -1152,7 +2007,7 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
     return 0;
   };
 
-  const netPnlQuote = num(metrics, "net_pnl_quote", "net_pnl", "total_pnl", "pnl");
+  const netPnlQuote = num(metrics, "net_pnl_quote", "total_pnl", "pnl");
   const netPnlPct = num(metrics, "net_pnl", "net_pnl_pct", "return_pct");
   const maxDrawdownUsd = num(metrics, "max_drawdown_usd", "max_drawdown");
   const maxDrawdownPct = num(metrics, "max_drawdown_pct");
@@ -1167,10 +2022,20 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
   let closeTypes: Record<string, number> = {};
   const rawCT = metrics.close_types;
   if (rawCT && typeof rawCT === "object") {
-    closeTypes = rawCT as Record<string, number>;
+    for (const [key, value] of Object.entries(rawCT as Record<string, number>)) {
+      const label = normalizeCloseType(key);
+      closeTypes[label] = (closeTypes[label] ?? 0) + Number(value);
+    }
   }
 
   let candles: CandleData[] = [];
+  let rsiSeries: RsiPoint[] = [];
+  let rsiLabel = "";
+  let targetTrend: TargetTrendOverlay = {
+    trendUpBand: [],
+    trendDnBand: [],
+    signals: [],
+  };
   const processedData = raw.processed_data;
   if (processedData) {
     const features = processedData.features ?? processedData;
@@ -1212,6 +2077,10 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
         }));
       }
     }
+    const rsiExtracted = extractRsiSeries(features);
+    rsiSeries = rsiExtracted.series;
+    rsiLabel = rsiExtracted.label;
+    targetTrend = extractTargetTrendOverlay(features);
   }
 
   let pnlTimeseries: PnlTimeseriesPoint[] = [];
@@ -1234,15 +2103,20 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
       .map((e: Record<string, unknown>) => {
         const config = (e.config ?? {}) as Record<string, unknown>;
         const customInfo = (e.custom_info ?? {}) as Record<string, unknown>;
+        const entryPrice = (customInfo.current_position_average_price ?? config.entry_price ?? e.entry_price ?? 0) as number;
+        const closeTimestamp = (e.close_timestamp ?? 0) as number;
+        const rawFilled = (e.filled_amount_quote ?? 0) as number;
+        const closeType = normalizeCloseType(e.close_type);
+        const isClosed = closeTimestamp > 0 && closeType !== "POSITION_HOLD";
         return {
           id: String(e.id ?? e.executor_id ?? ""),
           timestamp: (e.timestamp ?? 0) as number,
-          closeTimestamp: (e.close_timestamp ?? 0) as number,
+          closeTimestamp,
           side: normalizeSide(e.side),
-          closeType: String(e.close_type ?? ""),
+          closeType,
           netPnlQuote: (e.net_pnl_quote ?? 0) as number,
-          filledAmountQuote: (e.filled_amount_quote ?? 0) as number,
-          entryPrice: (customInfo.current_position_average_price ?? config.entry_price ?? e.entry_price ?? 0) as number,
+          filledAmountQuote: resolveEntryNotionalQuote(config, entryPrice, rawFilled, isClosed),
+          entryPrice,
           closePrice: (customInfo.close_price ?? e.close_price ?? 0) as number,
         };
       });
@@ -1279,6 +2153,9 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
     totalFees,
     closeTypes,
     candles,
+    rsiSeries,
+    rsiLabel,
+    targetTrend,
     pnlTimeseries,
     positionHeldTimeseries,
     executors,
@@ -1303,20 +2180,45 @@ function BacktestResults({
   taskConfig,
   pinnedData,
   pinnedConfig,
+  analysis,
+  onAnalyze,
+  isAnalyzing,
+  analyzeError,
 }: {
   data: BacktestData;
   taskConfig?: Record<string, unknown>;
   pinnedData?: BacktestData | null;
   pinnedConfig?: Record<string, unknown>;
+  analysis?: BacktestAnalysis;
+  onAnalyze?: (force?: boolean) => void;
+  isAnalyzing?: boolean;
+  analyzeError?: string | null;
 }) {
   const [showRaw, setShowRaw] = useState(false);
   const [showExecutors, setShowExecutors] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
+  const [showAnalysis, setShowAnalysis] = useState(true);
   const [chartExpanded, setChartExpanded] = useState(false);
 
   const controllerConfig = (taskConfig?.config ?? {}) as Record<string, unknown>;
   const controllerName = String(controllerConfig.controller_name ?? "");
   const configId = String(controllerConfig.id ?? "");
+  const resultLeverage = Math.max(numField(controllerConfig.leverage, 1), 1);
+  const marginReturnPct = data.netPnlPct * resultLeverage;
+  const chartRsiLongThreshold = controllerConfig.rsi_long_threshold != null
+    ? numField(controllerConfig.rsi_long_threshold, 20)
+    : undefined;
+  const chartRsiShortThreshold = controllerConfig.rsi_short_threshold != null
+    ? numField(controllerConfig.rsi_short_threshold, 70)
+    : undefined;
+  const ttEnabledInConfig = controllerConfig.tt_enabled === true
+    || controllerConfig.tt_enabled === "true";
+  const ttModeInConfig = String(controllerConfig.tt_signal_mode ?? "state");
+  const ttMissingFromResult = ttEnabledInConfig
+    && ttModeInConfig !== "off"
+    && !hasTargetTrendFeatures(data.raw.processed_data
+      ? ((data.raw.processed_data as Record<string, unknown>).features ?? data.raw.processed_data)
+      : null);
 
   // Close types total for stacked bar
   const closeTypesTotal = Object.values(data.closeTypes).reduce((s, v) => s + v, 0);
@@ -1348,13 +2250,100 @@ function BacktestResults({
               <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs sm:grid-cols-3 lg:grid-cols-4">
                 {Object.entries(controllerConfig)
                   .filter(([k]) => k !== "id" && k !== "controller_name" && k !== "type")
-                  .map(([key, value]) => (
+                  .map(([key, value]) => {
+                    let display = String(value);
+                    if (
+                      (key === "take_profit" || key === "stop_loss")
+                      && typeof value === "number"
+                    ) {
+                      display = `${barrierToPositionPct(value, resultLeverage).toFixed(2)}% margin`;
+                    } else if (key === "total_amount_quote" && typeof value === "number") {
+                      display = `${formatUsd(value)} notional (${formatUsd(value / resultLeverage)} margin @ ${resultLeverage}x)`;
+                    }
+                    return (
                     <div key={key} className="flex items-baseline gap-1.5 min-w-0">
                       <span className="text-[var(--color-text-muted)] shrink-0">{key.replace(/_/g, " ")}:</span>
-                      <span className="font-medium tabular-nums truncate">{String(value)}</span>
+                      <span className="font-medium tabular-nums truncate">{display}</span>
                     </div>
-                  ))}
+                    );
+                  })}
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* AI analysis */}
+      {onAnalyze && (
+        <div className="rounded-lg border border-[var(--color-primary)]/30 bg-[var(--color-primary)]/5 overflow-hidden">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[var(--color-primary)]/20">
+            <button
+              onClick={() => setShowAnalysis((v) => !v)}
+              className="flex items-center gap-2 min-w-0 text-left"
+            >
+              <Sparkles className="h-4 w-4 text-[var(--color-primary)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">AI Analysis</div>
+                {analysis?.model && (
+                  <div className="text-[10px] text-[var(--color-text-muted)]">
+                    {analysis.model}
+                    {analysis.generated_at
+                      ? ` · ${new Date(analysis.generated_at * 1000).toLocaleString()}`
+                      : ""}
+                  </div>
+                )}
+              </div>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 text-[var(--color-text-muted)] transition-transform ${showAnalysis ? "rotate-180" : ""}`}
+              />
+            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {analysis?.text && (
+                <button
+                  onClick={() => onAnalyze(true)}
+                  disabled={isAnalyzing}
+                  className="rounded-md border border-[var(--color-border)] px-3 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--color-surface-hover)] disabled:opacity-40"
+                >
+                  Re-analyze
+                </button>
+              )}
+              <button
+                onClick={() => onAnalyze(Boolean(analysis?.text))}
+                disabled={isAnalyzing}
+                className="flex items-center gap-1.5 rounded-md bg-[var(--color-primary)] px-3 py-1.5 text-xs font-semibold text-white transition-all hover:brightness-110 disabled:opacity-40"
+              >
+                {isAnalyzing ? (
+                  <Circle className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {analysis?.text ? "Refresh" : "Analyze Results"}
+              </button>
+            </div>
+          </div>
+          {showAnalysis && (
+            <div className="px-4 py-4">
+              {isAnalyzing && !analysis?.text && (
+                <div className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]">
+                  <Circle className="h-4 w-4 animate-spin text-[var(--color-primary)]" />
+                  Analyzing backtest results...
+                </div>
+              )}
+              {analyzeError && (
+                <div className="mb-3 rounded-md border border-[var(--color-red)]/30 bg-[var(--color-red)]/10 px-3 py-2 text-xs text-[var(--color-red)]">
+                  {analyzeError}
+                </div>
+              )}
+              {analysis?.text ? (
+                <div className="chat-markdown text-sm leading-relaxed">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{analysis.text}</ReactMarkdown>
+                </div>
+              ) : !isAnalyzing ? (
+                <p className="text-sm text-[var(--color-text-muted)]">
+                  Get an AI review of performance, risk, and concrete parameter recommendations.
+                  {pinnedData ? " Your pinned run will be used as a baseline." : ""}
+                </p>
+              ) : null}
             </div>
           )}
         </div>
@@ -1368,9 +2357,10 @@ function BacktestResults({
           pnl={data.netPnlQuote}
         />
         <HeroStatCard
-          label="Return"
-          value={data.netPnlPct ? formatPct(data.netPnlPct) : "\u2014"}
-          pnl={data.netPnlPct}
+          label="Return (margin)"
+          value={formatMetricPct(marginReturnPct)}
+          pnl={marginReturnPct}
+          hint={`${formatMetricPct(data.netPnlPct)} on notional · ${resultLeverage}x`}
         />
       </div>
 
@@ -1379,17 +2369,23 @@ function BacktestResults({
         <StatCard label="Executors" value={String(data.totalExecutors)} />
         <StatCard
           label="Sharpe Ratio"
-          value={data.sharpeRatio ? data.sharpeRatio.toFixed(2) : "\u2014"}
+          value={formatMetricFixed(data.sharpeRatio, 2)}
           color={data.sharpeRatio > 0 ? "var(--color-green)" : "var(--color-red)"}
         />
         <StatCard
           label="Profit Factor"
-          value={data.profitFactor ? data.profitFactor.toFixed(2) : "\u2014"}
+          value={formatMetricFixed(data.profitFactor, 2)}
           color={data.profitFactor > 1 ? "var(--color-green)" : "var(--color-red)"}
         />
         <StatCard
           label="Max Drawdown"
-          value={data.maxDrawdownUsd ? formatUsd(-Math.abs(data.maxDrawdownUsd)) : data.maxDrawdownPct ? formatPct(-Math.abs(data.maxDrawdownPct)) : "\u2014"}
+          value={
+            Number.isFinite(data.maxDrawdownUsd)
+              ? formatUsd(-Math.abs(data.maxDrawdownUsd))
+              : Number.isFinite(data.maxDrawdownPct)
+                ? formatPct(-Math.abs(data.maxDrawdownPct))
+                : "\u2014"
+          }
           color="var(--color-red)"
         />
       </div>
@@ -1398,21 +2394,21 @@ function BacktestResults({
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatCard
           label="Accuracy Long"
-          value={data.accuracyLong ? (data.accuracyLong * 100).toFixed(1) + "%" : "\u2014"}
+          value={Number.isFinite(data.accuracyLong) ? (data.accuracyLong * 100).toFixed(1) + "%" : "\u2014"}
           color={data.accuracyLong >= 0.5 ? "var(--color-green)" : "var(--color-red)"}
         />
         <StatCard
           label="Accuracy Short"
-          value={data.accuracyShort ? (data.accuracyShort * 100).toFixed(1) + "%" : "\u2014"}
+          value={Number.isFinite(data.accuracyShort) ? (data.accuracyShort * 100).toFixed(1) + "%" : "\u2014"}
           color={data.accuracyShort >= 0.5 ? "var(--color-green)" : "var(--color-red)"}
         />
         <StatCard
-          label="Total Volume"
-          value={data.totalVolume ? formatUsd(data.totalVolume) : "\u2014"}
+          label="Round-trip Volume"
+          value={formatMetricUsd(data.totalVolume)}
         />
         <StatCard
           label="Total Fees"
-          value={data.totalFees ? formatUsd(data.totalFees) : "\u2014"}
+          value={formatMetricUsd(data.totalFees)}
           color="var(--color-red)"
         />
       </div>
@@ -1468,6 +2464,13 @@ function BacktestResults({
         <ComparisonTable current={data} pinned={pinnedData} pinnedConfig={pinnedConfig} currentConfig={taskConfig} />
       )}
 
+      {ttMissingFromResult && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          Target Trend is enabled but this result has no TT columns. Restart hummingbot-api with the
+          updated controller and re-run the backtest.
+        </div>
+      )}
+
       {/* Chart */}
       {data.candles.length > 0 && (
         <>
@@ -1479,7 +2482,11 @@ function BacktestResults({
             >
               <Maximize2 className="h-4 w-4" />
             </button>
-            <BacktestChart data={data} />
+            <BacktestChart
+              data={data}
+              rsiLongThreshold={chartRsiLongThreshold}
+              rsiShortThreshold={chartRsiShortThreshold}
+            />
           </div>
 
           {chartExpanded && (
@@ -1495,7 +2502,11 @@ function BacktestResults({
                 </button>
               </div>
               <div className="flex-1 overflow-auto p-4">
-                <BacktestChart data={data} />
+                <BacktestChart
+              data={data}
+              rsiLongThreshold={chartRsiLongThreshold}
+              rsiShortThreshold={chartRsiShortThreshold}
+            />
               </div>
             </div>
           )}
@@ -1524,7 +2535,7 @@ function BacktestResults({
                     <th className="whitespace-nowrap px-3 py-2 text-left text-xs font-medium text-[var(--color-text-muted)]">Close</th>
                     <th className="whitespace-nowrap px-3 py-2 text-right text-xs font-medium text-[var(--color-text-muted)]">Entry</th>
                     <th className="whitespace-nowrap px-3 py-2 text-right text-xs font-medium text-[var(--color-text-muted)]">Exit</th>
-                    <th className="whitespace-nowrap px-3 py-2 text-right text-xs font-medium text-[var(--color-text-muted)]">Amount</th>
+                    <th className="whitespace-nowrap px-3 py-2 text-right text-xs font-medium text-[var(--color-text-muted)]">Notional</th>
                     <th className="whitespace-nowrap px-3 py-2 text-right text-xs font-medium text-[var(--color-text-muted)]">PnL</th>
                   </tr>
                 </thead>
@@ -1562,7 +2573,7 @@ function BacktestResults({
                           {ex.closePrice ? ex.closePrice.toPrecision(6) : "\u2014"}
                         </td>
                         <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-xs">
-                          {ex.filledAmountQuote ? formatUsd(ex.filledAmountQuote) : "\u2014"}
+                          {formatMetricUsd(ex.filledAmountQuote)}
                         </td>
                         <td
                           className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-xs font-medium"
@@ -1614,6 +2625,15 @@ function ComparisonTable({
   const currentName = String((currentConfig?.config as Record<string, unknown>)?.id ?? "Current");
   const pinnedName = String((pinnedConfig?.config as Record<string, unknown>)?.id ?? "Pinned");
 
+  const currentLeverage = Math.max(
+    numField((currentConfig?.config as Record<string, unknown> | undefined)?.leverage, 1),
+    1,
+  );
+  const pinnedLeverage = Math.max(
+    numField((pinnedConfig?.config as Record<string, unknown> | undefined)?.leverage, 1),
+    1,
+  );
+
   const rows: { label: string; currentVal: string; pinnedVal: string; currentColor?: string; pinnedColor?: string }[] = [
     {
       label: "Net PnL",
@@ -1623,26 +2643,34 @@ function ComparisonTable({
       pinnedColor: pnlColor(pinned.netPnlQuote),
     },
     {
-      label: "Return",
-      currentVal: current.netPnlPct ? formatPct(current.netPnlPct) : "\u2014",
-      pinnedVal: pinned.netPnlPct ? formatPct(pinned.netPnlPct) : "\u2014",
-      currentColor: pnlColor(current.netPnlPct),
-      pinnedColor: pnlColor(pinned.netPnlPct),
+      label: "Return (margin)",
+      currentVal: formatMetricPct(current.netPnlPct * currentLeverage),
+      pinnedVal: formatMetricPct(pinned.netPnlPct * pinnedLeverage),
+      currentColor: pnlColor(current.netPnlPct * currentLeverage),
+      pinnedColor: pnlColor(pinned.netPnlPct * pinnedLeverage),
     },
     {
       label: "Sharpe",
-      currentVal: current.sharpeRatio ? current.sharpeRatio.toFixed(2) : "\u2014",
-      pinnedVal: pinned.sharpeRatio ? pinned.sharpeRatio.toFixed(2) : "\u2014",
+      currentVal: formatMetricFixed(current.sharpeRatio, 2),
+      pinnedVal: formatMetricFixed(pinned.sharpeRatio, 2),
     },
     {
       label: "Profit Factor",
-      currentVal: current.profitFactor ? current.profitFactor.toFixed(2) : "\u2014",
-      pinnedVal: pinned.profitFactor ? pinned.profitFactor.toFixed(2) : "\u2014",
+      currentVal: formatMetricFixed(current.profitFactor, 2),
+      pinnedVal: formatMetricFixed(pinned.profitFactor, 2),
     },
     {
       label: "Max Drawdown",
-      currentVal: current.maxDrawdownUsd ? formatUsd(-Math.abs(current.maxDrawdownUsd)) : "\u2014",
-      pinnedVal: pinned.maxDrawdownUsd ? formatUsd(-Math.abs(pinned.maxDrawdownUsd)) : "\u2014",
+      currentVal: Number.isFinite(current.maxDrawdownUsd)
+        ? formatUsd(-Math.abs(current.maxDrawdownUsd))
+        : Number.isFinite(current.maxDrawdownPct)
+          ? formatPct(-Math.abs(current.maxDrawdownPct))
+          : "\u2014",
+      pinnedVal: Number.isFinite(pinned.maxDrawdownUsd)
+        ? formatUsd(-Math.abs(pinned.maxDrawdownUsd))
+        : Number.isFinite(pinned.maxDrawdownPct)
+          ? formatPct(-Math.abs(pinned.maxDrawdownPct))
+          : "\u2014",
       currentColor: "var(--color-red)",
       pinnedColor: "var(--color-red)",
     },
@@ -1652,14 +2680,14 @@ function ComparisonTable({
       pinnedVal: String(pinned.totalExecutors),
     },
     {
-      label: "Volume",
-      currentVal: current.totalVolume ? formatUsd(current.totalVolume) : "\u2014",
-      pinnedVal: pinned.totalVolume ? formatUsd(pinned.totalVolume) : "\u2014",
+      label: "Round-trip Volume",
+      currentVal: formatMetricUsd(current.totalVolume),
+      pinnedVal: formatMetricUsd(pinned.totalVolume),
     },
     {
       label: "Fees",
-      currentVal: current.totalFees ? formatUsd(current.totalFees) : "\u2014",
-      pinnedVal: pinned.totalFees ? formatUsd(pinned.totalFees) : "\u2014",
+      currentVal: formatMetricUsd(current.totalFees),
+      pinnedVal: formatMetricUsd(pinned.totalFees),
     },
   ];
 
@@ -1715,10 +2743,12 @@ function HeroStatCard({
   label,
   value,
   pnl,
+  hint,
 }: {
   label: string;
   value: string;
   pnl: number;
+  hint?: string;
 }) {
   const isPositive = pnl >= 0;
   return (
@@ -1738,6 +2768,9 @@ function HeroStatCard({
       >
         {value}
       </div>
+      {hint && (
+        <div className="mt-1 text-[10px] text-[var(--color-text-muted)]">{hint}</div>
+      )}
     </div>
   );
 }

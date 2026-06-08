@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Literal
 
+from condor.web.hummingbot_client_helpers import (
+    http_error_from_client,
+    with_hummingbot_client_retry,
+)
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config_manager import get_config_manager
+from condor.backtest_analysis import analyze_backtest, resolve_analysis_model
 from condor.backtest_store import get_backtest_store
 from condor.web.auth import get_current_user
 from condor.web.models import WebUser
@@ -48,6 +54,94 @@ class SubmitBacktestRequest(BaseModel):
     end_time: int
     backtesting_resolution: str = "1m"
     trade_cost: float = 0.0002
+    maker_fee: float | None = None
+    taker_fee: float | None = None
+    entry_fee_type: Literal["maker", "taker"] = "taker"
+    exit_fee_type: Literal["maker", "taker"] = "taker"
+    config_overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class AnalyzeBacktestRequest(BaseModel):
+    pinned_task_id: str | None = None
+    force: bool = False
+
+
+def resolve_trade_cost(
+    trade_cost: float,
+    maker_fee: float | None,
+    taker_fee: float | None,
+    entry_fee_type: Literal["maker", "taker"],
+    exit_fee_type: Literal["maker", "taker"],
+) -> float:
+    """Map maker/taker legs to hummingbot's single per-leg trade_cost parameter."""
+    if maker_fee is not None and taker_fee is not None:
+        entry_rate = maker_fee if entry_fee_type == "maker" else taker_fee
+        exit_rate = maker_fee if exit_fee_type == "maker" else taker_fee
+        return (entry_rate + exit_rate) / 2
+    return trade_cost
+
+
+def _merge_backtest_config(
+    saved_config: dict,
+    overrides: dict[str, Any] | None,
+    backtesting_resolution: str,
+) -> tuple[dict, str]:
+    """Merge controller overrides without coupling signal interval to simulation resolution."""
+    merged = {**saved_config, **(overrides or {})}
+    # Strip simulation-only keys from the controller config passed to hummingbot.
+    merged.pop("backtesting_resolution", None)
+    resolution = backtesting_resolution or "1m"
+    return _coerce_numeric_values(merged), resolution
+
+
+def _http_error_from_client(exc: Exception) -> HTTPException:
+    return http_error_from_client(exc)
+
+
+async def _get_controller_config_with_retry(
+    cm,
+    server_name: str,
+    config_id: str,
+) -> dict:
+    config = await with_hummingbot_client_retry(
+        cm,
+        server_name,
+        lambda c: c.controllers.get_controller_config(config_id),
+    )
+    if not config:
+        raise HTTPException(status_code=404, detail=f"Config '{config_id}' not found")
+    return config
+
+
+async def _load_backtest_task(cm, store, server_name: str, task_id: str) -> dict:
+    """Load a backtest task from hummingbot-api or local store."""
+    task: dict[str, Any] | None = None
+    try:
+        client = await cm.get_client(server_name)
+        live = await client.backtesting.get_task(task_id)
+        if isinstance(live, dict):
+            task = live
+    except Exception:
+        task = None
+
+    saved = store.get_result(task_id)
+    if saved:
+        if task:
+            if saved.get("analysis"):
+                task["analysis"] = saved["analysis"]
+            if task.get("status") == "completed":
+                store.save_result(server_name, task_id, task)
+                task["saved"] = True
+        else:
+            task = {**saved, "saved": True}
+    elif isinstance(task, dict) and task.get("status") == "completed":
+        store.save_result(server_name, task_id, task)
+        task["saved"] = True
+
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task.setdefault("task_id", task_id)
+    return task
 
 
 @router.post("/servers/{name}/backtesting/tasks")
@@ -62,18 +156,45 @@ async def submit_backtest_task(
 
     client = await cm.get_client(name)
 
-    # Resolve config
-    config = await client.controllers.get_controller_config(body.config_id)
-    if not config:
-        raise HTTPException(status_code=404, detail=f"Config '{body.config_id}' not found")
+    try:
+        config = await _get_controller_config_with_retry(cm, name, body.config_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _http_error_from_client(exc) from exc
 
-    result = await client.backtesting.submit_task(
-        start_time=body.start_time,
-        end_time=body.end_time,
-        backtesting_resolution=body.backtesting_resolution,
-        trade_cost=body.trade_cost,
-        config=_coerce_numeric_values(config),
+    merged_config, resolution = _merge_backtest_config(
+        config,
+        body.config_overrides,
+        body.backtesting_resolution,
     )
+
+    resolved_trade_cost = resolve_trade_cost(
+        body.trade_cost,
+        body.maker_fee,
+        body.taker_fee,
+        body.entry_fee_type,
+        body.exit_fee_type,
+    )
+
+    try:
+        result = await client.backtesting.submit_task(
+            start_time=body.start_time,
+            end_time=body.end_time,
+            backtesting_resolution=resolution,
+            trade_cost=resolved_trade_cost,
+            config=merged_config,
+        )
+    except Exception as exc:
+        raise _http_error_from_client(exc) from exc
+    if isinstance(result, dict):
+        result["fee_settings"] = {
+            "trade_cost": resolved_trade_cost,
+            "maker_fee": body.maker_fee,
+            "taker_fee": body.taker_fee,
+            "entry_fee_type": body.entry_fee_type,
+            "exit_fee_type": body.exit_fee_type,
+        }
     return result
 
 
@@ -107,6 +228,7 @@ async def list_backtest_tasks(
                 "status": "completed",
                 "result": entry.get("result"),
                 "config": entry.get("config"),
+                "analysis": entry.get("analysis"),
                 "saved": True,
             })
 
@@ -131,27 +253,54 @@ async def get_backtest_task(
         raise HTTPException(status_code=403, detail="No access")
 
     store = get_backtest_store()
+    return await _load_backtest_task(cm, store, name, task_id)
 
-    # Try live first
+
+@router.post("/servers/{name}/backtesting/tasks/{task_id}/analyze")
+async def analyze_backtest_task(
+    name: str,
+    task_id: str,
+    body: AnalyzeBacktestRequest | None = None,
+    user: WebUser = Depends(get_current_user),
+):
+    cm = get_config_manager()
+    if not cm.has_server_access(user.id, name):
+        raise HTTPException(status_code=403, detail="No access")
+
+    store = get_backtest_store()
+    task = await _load_backtest_task(cm, store, name, task_id)
+
+    if task.get("status") != "completed":
+        raise HTTPException(status_code=400, detail="Backtest must be completed before analysis")
+
+    body = body or AnalyzeBacktestRequest()
+    cached = task.get("analysis")
+    if cached and isinstance(cached, dict) and cached.get("text") and not body.force:
+        return cached
+
+    pinned_task = None
+    if body.pinned_task_id:
+        try:
+            pinned_task = await _load_backtest_task(cm, store, name, body.pinned_task_id)
+        except HTTPException:
+            pinned_task = None
+
+    model_key = resolve_analysis_model(cm.get_user_preferences(user.id))
     try:
-        client = await cm.get_client(name)
-        result = await client.backtesting.get_task(task_id)
+        analysis = await analyze_backtest(
+            task,
+            model_key=model_key,
+            pinned_task=pinned_task,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Backtest analysis failed for task %s", task_id)
+        raise HTTPException(status_code=502, detail=f"Analysis failed: {exc}") from exc
 
-        # Auto-save completed results
-        if isinstance(result, dict) and result.get("status") == "completed":
-            store.save_result(name, task_id, result)
-            result["saved"] = True
-
-        return result
-    except Exception:
-        pass
-
-    # Fallback to saved
-    saved = store.get_result(task_id)
-    if saved:
-        return {**saved, "saved": True}
-
-    raise HTTPException(status_code=404, detail="Task not found")
+    merged_task = {**task, "analysis": analysis}
+    store.save_analysis(name, task_id, analysis)
+    return analysis
 
 
 @router.delete("/servers/{name}/backtesting/tasks/{task_id}")

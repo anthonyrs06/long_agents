@@ -353,6 +353,20 @@ class ConfigManager:
         async with self._client_locks[name]:
             return await self._get_or_create_client(name, HummingbotAPIClient)
 
+    async def invalidate_client(self, name: str) -> None:
+        """Drop a cached API client so the next request reconnects."""
+        if name not in self._client_locks:
+            self._client_locks[name] = asyncio.Lock()
+
+        async with self._client_locks[name]:
+            entry = self._clients.pop(name, None)
+            if entry:
+                client, _ = entry
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+
     async def _get_or_create_client(self, name: str, HummingbotAPIClient):
         """Inner client acquisition — must be called under _client_locks[name]."""
         # Re-check under lock (another coroutine may have just created it)
@@ -362,10 +376,10 @@ class ConfigManager:
                 # Fast path: recently verified
                 return client
             elif time.time() - last_verified < self._client_ttl:
-                # Needs liveness check
+                # Needs liveness check — use controllers endpoint (always present)
                 try:
                     await asyncio.wait_for(
-                        client.accounts.list_accounts(), timeout=5
+                        client.controllers.list_controller_configs(), timeout=5
                     )
                     self._clients[name] = (client, time.time())
                     return client
@@ -397,7 +411,7 @@ class ConfigManager:
 
         try:
             await client.init()
-            await client.accounts.list_accounts()
+            await client.controllers.list_controller_configs()
             self._clients[name] = (client, time.time())
             logger.info(f"Connected to server '{name}' at {base_url}")
             return client

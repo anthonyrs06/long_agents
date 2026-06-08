@@ -543,9 +543,17 @@ export interface BacktestTask {
   status: "pending" | "running" | "completed" | "failed";
   config?: Record<string, unknown>;
   result?: Record<string, unknown>;
+  analysis?: BacktestAnalysis;
   error?: string;
   created_at?: number;
   saved?: boolean;
+}
+
+export interface BacktestAnalysis {
+  text: string;
+  model: string;
+  generated_at: number;
+  summary?: Record<string, unknown>;
 }
 
 // ── API functions ──
@@ -862,6 +870,11 @@ export const api = {
       end_time: number;
       backtesting_resolution?: string;
       trade_cost?: number;
+      maker_fee?: number;
+      taker_fee?: number;
+      entry_fee_type?: "maker" | "taker";
+      exit_fee_type?: "maker" | "taker";
+      config_overrides?: Record<string, unknown>;
     },
   ) =>
     apiFetch<BacktestTask>(`/api/v1/servers/${server}/backtesting/tasks`, {
@@ -881,6 +894,19 @@ export const api = {
     apiFetch<Record<string, unknown>>(
       `/api/v1/servers/${server}/backtesting/tasks/${taskId}`,
       { method: "DELETE" },
+    ),
+
+  analyzeBacktest: (
+    server: string,
+    taskId: string,
+    data?: { pinned_task_id?: string | null; force?: boolean },
+  ) =>
+    apiFetch<BacktestAnalysis>(
+      `/api/v1/servers/${server}/backtesting/tasks/${taskId}/analyze`,
+      {
+        method: "POST",
+        body: JSON.stringify(data ?? {}),
+      },
     ),
 
   getSavedBacktests: (server: string) =>
