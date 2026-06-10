@@ -25,10 +25,15 @@ from condor.acp.client import (
     ToolCallEvent,
     ToolCallUpdate,
 )
+from condor.acp.managed_agent_client import (
+    ManagedAgentClient,
+    is_managed_agent_key,
+    resolve_managed_model,
+)
 from condor.acp.pydantic_ai_client import PydanticAIClient, is_pydantic_ai_model
 
 from .journal import JournalManager, next_experiment_number, next_session_number
-from .prompts import build_tick_prompt
+from .prompts import build_managed_system_prompt, build_managed_tick_prompt, build_tick_prompt
 from .risk import RiskEngine, RiskLimits, auto_approve_with_risk_check
 from .strategy import Strategy
 from .providers import ProviderRegistry
@@ -272,18 +277,34 @@ class TickEngine:
                 self._cached_routines_section = ""
 
         next_tick = self.journal.tick_count + 1 if self.journal else 1
-        prompt = build_tick_prompt(
-            strategy=self.strategy,
-            config=self.config,
-            core_data=core_data_summaries,
-            learnings=learnings,
-            summary=summary,
-            recent_decisions=recent_decisions,
-            risk_state=risk_state.to_dict(),
-            tick_number=next_tick,
-            agent_id=self.agent_id,
-            cached_routines_section=self._cached_routines_section or None,
-        )
+        agent_key = self.config.get("agent_key") or self.strategy.agent_key
+        if is_managed_agent_key(agent_key):
+            # Managed sessions are persistent: static content (rules, strategy,
+            # routines) lives in the hosted agent's system prompt, so the
+            # per-tick message only carries dynamic state.
+            prompt = build_managed_tick_prompt(
+                config=self.config,
+                core_data=core_data_summaries,
+                learnings=learnings,
+                risk_state=risk_state.to_dict(),
+                tick_number=next_tick,
+                agent_id=self.agent_id,
+                summary=summary,
+                recent_decisions=recent_decisions,
+            )
+        else:
+            prompt = build_tick_prompt(
+                strategy=self.strategy,
+                config=self.config,
+                core_data=core_data_summaries,
+                learnings=learnings,
+                summary=summary,
+                recent_decisions=recent_decisions,
+                risk_state=risk_state.to_dict(),
+                tick_number=next_tick,
+                agent_id=self.agent_id,
+                cached_routines_section=self._cached_routines_section or None,
+            )
 
         # Inject pending user directives
         if self._pending_directives:
@@ -420,8 +441,8 @@ class TickEngine:
     # Client factory
     # ------------------------------------------------------------------
 
-    async def _create_client(self) -> "ACPClient | PydanticAIClient":
-        """Build an ACP or PydanticAI client (does NOT start it)."""
+    async def _create_client(self) -> "ACPClient | PydanticAIClient | ManagedAgentClient":
+        """Build an ACP, PydanticAI, or ManagedAgent client (does NOT start it)."""
         from handlers.agents._shared import (
             build_mcp_servers_for_agent,
             build_mcp_servers_for_session,
@@ -446,9 +467,30 @@ class TickEngine:
         permission_cb = auto_approve_with_risk_check(self.risk, risk_state, execution_mode=mode)
 
         agent_key = self.config.get("agent_key") or self.strategy.agent_key
-        use_pydantic_ai = is_pydantic_ai_model(agent_key)
 
-        if use_pydantic_ai:
+        if is_managed_agent_key(agent_key):
+            # Claude Managed Agents: persistent hosted session + memory store.
+            # Trading tools execute locally via the MCP bridge, gated by the
+            # same permission callback. Experiments get ephemeral sessions so
+            # dry runs never pollute the live conversation.
+            model = resolve_managed_model(agent_key, self.config.get("model") or "")
+            system_prompt = build_managed_system_prompt(
+                self.strategy, self.config,
+                routines_section=self._cached_routines_section or "",
+            )
+            return ManagedAgentClient(
+                model=model,
+                system_prompt=system_prompt,
+                agent_name=self.strategy.name,
+                slug=self.strategy.slug,
+                agent_dir=self.strategy.agent_dir,
+                mcp_servers=mcp_servers,
+                permission_callback=permission_cb,
+                persist_session=not self.is_experiment,
+                working_dir=get_project_dir(),
+            )
+
+        if is_pydantic_ai_model(agent_key):
             import os
             base_url = self.config.get("model_base_url") or None
             tool_filter_mode = (
@@ -465,11 +507,16 @@ class TickEngine:
             )
         else:
             agent_cmd = ACP_COMMANDS.get(agent_key, ACP_COMMANDS["claude-code"])
+            # Pin a specific model for the ACP subprocess (claude-agent-acp
+            # takes no model flag, but the Claude CLI honors ANTHROPIC_MODEL).
+            model = self.config.get("model") or ""
+            extra_env = {"ANTHROPIC_MODEL": model} if model else None
             return ACPClient(
                 command=agent_cmd,
                 working_dir=get_project_dir(),
                 mcp_servers=mcp_servers,
                 permission_callback=permission_cb,
+                extra_env=extra_env,
             )
 
     # ------------------------------------------------------------------

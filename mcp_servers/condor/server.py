@@ -605,21 +605,34 @@ def _local_journal_write(params: dict) -> dict:
 
     engine = get_engine(agent_id)
     if engine:
-        if engine.is_experiment:
-            return {"error": "experiments don't have a journal — use dry_runs/ for results"}
-        session_dir = engine.session_dir
+        session_dir = None if engine.is_experiment else engine.session_dir
         agent_dir = engine.strategy.agent_dir
     else:
         from condor.trading_agent.journal import resolve_agent_dirs
         session_dir, agent_dir = resolve_agent_dirs(agent_id)
-    if not session_dir:
-        return {"error": "no journal available for this agent"}
-    jm = JournalManager(agent_id, session_dir=session_dir, agent_dir=agent_dir)
 
     entry_type = params.get("entry_type", "action")
     text = params.get("text", "")
     if not text:
         return {"error": "text is required"}
+
+    if not session_dir:
+        # Experiments (dry_run/run_once) have no session journal, but
+        # learnings live at the agent level and must persist.
+        if agent_dir and entry_type == "learning":
+            from condor.trading_agent.journal import append_learning_to_file
+            append_learning_to_file(
+                agent_dir / "learnings.md", text, params.get("category", "market")
+            )
+            return {"written": True}
+        if agent_dir:
+            return {
+                "written": False,
+                "note": "experiment mode — action/state entries are captured in the dry_runs/ snapshot",
+            }
+        return {"error": "no journal available for this agent"}
+
+    jm = JournalManager(agent_id, session_dir=session_dir, agent_dir=agent_dir)
 
     if entry_type == "learning":
         category = params.get("category", "market")

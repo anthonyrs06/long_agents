@@ -253,6 +253,60 @@ def save_experiment_snapshot(
     return path
 
 
+def append_learning_to_file(path: Path, text_content: str, category: str = "") -> None:
+    """Append a learning to a learnings.md file, deduplicating against existing ones.
+
+    Standalone so it works without a session (e.g. dry-run experiments still
+    persist agent-level learnings).
+    """
+    if not path.exists():
+        path.write_text(LEARNINGS_TEMPLATE)
+
+    # Resolve category to section header
+    cat = category if category in LEARNING_CATEGORIES else DEFAULT_LEARNING_CATEGORY
+    section_header = LEARNING_CATEGORIES[cat]
+
+    full_text = path.read_text()
+
+    # Extract existing learnings from the target section
+    pattern = rf"(^## {re.escape(section_header)}\n)(.*?)(?=^## |\Z)"
+    m = re.search(pattern, full_text, re.MULTILINE | re.DOTALL)
+    if m:
+        section_content = m.group(2).strip()
+        existing_lines = [l for l in section_content.splitlines() if l.startswith("- ")]
+    else:
+        existing_lines = []
+
+    # Deduplicate against ALL category sections (not just the target)
+    normalized_new = _normalize(text_content)
+    for cat_header in LEARNING_CATEGORIES.values():
+        cat_pattern = rf"^## {re.escape(cat_header)}\n(.*?)(?=^## |\Z)"
+        cm = re.search(cat_pattern, full_text, re.MULTILINE | re.DOTALL)
+        if not cm:
+            continue
+        for line in cm.group(1).strip().splitlines():
+            if not line.startswith("- "):
+                continue
+            existing_text = re.sub(r"^- (\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] |\[\d{2}:\d{2}\] )?", "", line)
+            if _normalize(existing_text) == normalized_new:
+                return
+            if _word_overlap(normalized_new, _normalize(existing_text)) > 0.5:
+                return
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    existing_lines.append(f"- [{now}] {text_content}")
+
+    if len(existing_lines) > MAX_LEARNINGS:
+        existing_lines = existing_lines[-MAX_LEARNINGS:]
+
+    new_section = "\n".join(existing_lines)
+    if m:
+        new_text = full_text[:m.start(2)] + new_section + "\n\n" + full_text[m.end(2):]
+    else:
+        new_text = full_text.rstrip() + f"\n\n## {section_header}\n{new_section}\n"
+    path.write_text(new_text)
+
+
 class JournalManager:
     """Read/write journal + tracker for one agent session.
 
@@ -346,53 +400,7 @@ class JournalManager:
         if not path:
             self._append_learning_to_journal(text_content)
             return
-
-        if not path.exists():
-            path.write_text(LEARNINGS_TEMPLATE)
-
-        # Resolve category to section header
-        cat = category if category in LEARNING_CATEGORIES else DEFAULT_LEARNING_CATEGORY
-        section_header = LEARNING_CATEGORIES[cat]
-
-        full_text = path.read_text()
-
-        # Extract existing learnings from the target section
-        pattern = rf"(^## {re.escape(section_header)}\n)(.*?)(?=^## |\Z)"
-        m = re.search(pattern, full_text, re.MULTILINE | re.DOTALL)
-        if m:
-            section_content = m.group(2).strip()
-            existing_lines = [l for l in section_content.splitlines() if l.startswith("- ")]
-        else:
-            existing_lines = []
-
-        # Deduplicate against ALL category sections (not just the target)
-        normalized_new = _normalize(text_content)
-        for cat_header in LEARNING_CATEGORIES.values():
-            cat_pattern = rf"^## {re.escape(cat_header)}\n(.*?)(?=^## |\Z)"
-            cm = re.search(cat_pattern, full_text, re.MULTILINE | re.DOTALL)
-            if not cm:
-                continue
-            for line in cm.group(1).strip().splitlines():
-                if not line.startswith("- "):
-                    continue
-                existing_text = re.sub(r"^- (\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] |\[\d{2}:\d{2}\] )?", "", line)
-                if _normalize(existing_text) == normalized_new:
-                    return
-                if _word_overlap(normalized_new, _normalize(existing_text)) > 0.5:
-                    return
-
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-        existing_lines.append(f"- [{now}] {text_content}")
-
-        if len(existing_lines) > MAX_LEARNINGS:
-            existing_lines = existing_lines[-MAX_LEARNINGS:]
-
-        new_section = "\n".join(existing_lines)
-        if m:
-            new_text = full_text[:m.start(2)] + new_section + "\n\n" + full_text[m.end(2):]
-        else:
-            new_text = full_text.rstrip() + f"\n\n## {section_header}\n{new_section}\n"
-        path.write_text(new_text)
+        append_learning_to_file(path, text_content, category)
 
     def _append_learning_to_journal(self, text_content: str) -> None:
         """Legacy: append learning to journal's Learnings section."""
