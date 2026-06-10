@@ -184,10 +184,17 @@ class ManagedAgentClient:
         if state.get("agent_id") and state.get("agent_fingerprint") == fingerprint:
             self._agent_id = state["agent_id"]
         else:
+            superseded = state.get("agent_id", "")
             self._agent_id = await self._create_agent(tool_defs)
             state["agent_id"] = self._agent_id
             state["agent_fingerprint"] = fingerprint
             state.pop("session_id", None)  # old session belongs to the old agent
+            if superseded:
+                try:
+                    await self._sdk.beta.agents.archive(superseded)
+                    log.info("Archived superseded managed agent %s", superseded)
+                except Exception:
+                    log.warning("Failed to archive superseded agent %s", superseded)
 
         environment_id = await self._ensure_environment()
         store_id = state.get("memory_store_id") or await self._ensure_memory_store()
@@ -222,8 +229,23 @@ class ManagedAgentClient:
         )
 
     async def stop(self) -> None:
-        """Close local resources. The hosted session stays alive on purpose."""
+        """Close local resources.
+
+        Persistent sessions stay alive on purpose (they carry the loop's
+        conversation). Ephemeral experiment sessions are deleted so dry runs
+        don't accumulate server-side conversation data.
+        """
         await self._bridge.stop()
+        if not self.persist_session and self._session_id and self._sdk is not None:
+            try:
+                await self._sdk.beta.sessions.delete(self._session_id)
+                log.info("Deleted ephemeral managed session %s", self._session_id)
+            except Exception:
+                log.warning(
+                    "Failed to delete ephemeral session %s (idle sessions don't bill)",
+                    self._session_id,
+                )
+            self._session_id = ""
         self._started = False
 
     @property

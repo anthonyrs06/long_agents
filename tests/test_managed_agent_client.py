@@ -87,6 +87,8 @@ class _FakeSDK:
         self.created_sessions: list[dict] = []
         self.created_stores: list[dict] = []
         self.created_envs: list[dict] = []
+        self.archived_agents: list[str] = []
+        self.deleted_sessions: list[str] = []
         self.sent_events: list[dict] = []
         self.user_message_ids: list[str] = []
         self.stale_events: list = []
@@ -108,6 +110,10 @@ class _FakeSDK:
             async def create(self, **kw):
                 sdk.created_agents.append(kw)
                 return _ev(id=sdk._next_id("agent"))
+
+            async def archive(self, agent_id, **kw):
+                sdk.archived_agents.append(agent_id)
+                return _ev(id=agent_id, archived_at="now")
 
         class _Envs:
             async def create(self, **kw):
@@ -148,6 +154,10 @@ class _FakeSDK:
 
             async def retrieve(self, session_id, **kw):
                 return _ev(id=session_id, status=sdk.session_status, archived_at=None)
+
+            async def delete(self, session_id, **kw):
+                sdk.deleted_sessions.append(session_id)
+                return _ev(id=session_id, type="session.deleted")
 
         return _ev(
             agents=_Agents(),
@@ -465,11 +475,80 @@ def test_prompt_stream_skips_stale_history_before_sent_message(tmp_path):
 
 
 def test_stop_leaves_session_alive_and_closes_bridge(tmp_path):
+    sdk = _FakeSDK()
     bridge = _FakeBridge()
-    client = _make_client(tmp_path, bridge=bridge)
+    client = _make_client(tmp_path, sdk=sdk, bridge=bridge)
     asyncio.run(client.start())
     asyncio.run(client.stop())
     assert bridge.stopped
+    # Persistent session is NOT deleted -- it carries the conversation
+    assert sdk.deleted_sessions == []
     # State still holds the session for the next tick
     state = json.loads((tmp_path / "state" / "managed_agent.json").read_text())
     assert state["session_id"]
+
+
+# ---------------------------------------------------------------------------
+# Hosted-resource cleanup
+# ---------------------------------------------------------------------------
+
+def test_stop_deletes_ephemeral_session(tmp_path):
+    """Experiment sessions (persist_session=False) are deleted on stop."""
+    sdk = _FakeSDK()
+    client = _make_client(tmp_path, sdk=sdk, persist_session=False)
+    asyncio.run(client.start())
+    asyncio.run(client.stop())
+    assert len(sdk.deleted_sessions) == 1
+    assert sdk.deleted_sessions[0].startswith("session_")
+
+
+def test_stop_survives_session_delete_failure(tmp_path):
+    sdk = _FakeSDK()
+
+    async def _boom(session_id, **kw):
+        raise RuntimeError("api down")
+
+    sdk.beta.sessions.delete = _boom
+    bridge = _FakeBridge()
+    client = _make_client(tmp_path, sdk=sdk, bridge=bridge, persist_session=False)
+    asyncio.run(client.start())
+    asyncio.run(client.stop())  # must not raise
+    assert bridge.stopped
+
+
+def test_changed_fingerprint_archives_superseded_agent(tmp_path):
+    client = _make_client(tmp_path)
+    asyncio.run(client.start())
+    asyncio.run(client.stop())
+
+    sdk2 = _FakeSDK()
+    client2 = _make_client(tmp_path, sdk=sdk2, system_prompt="DIFFERENT")
+    asyncio.run(client2.start())
+    asyncio.run(client2.stop())
+    # Old agent (agent_001 from the first SDK) archived when replaced
+    assert sdk2.archived_agents == ["agent_001"]
+
+
+def test_first_provision_archives_nothing(tmp_path):
+    sdk = _FakeSDK()
+    client = _make_client(tmp_path, sdk=sdk)
+    asyncio.run(client.start())
+    asyncio.run(client.stop())
+    assert sdk.archived_agents == []
+
+
+def test_archive_failure_does_not_block_provisioning(tmp_path):
+    client = _make_client(tmp_path)
+    asyncio.run(client.start())
+    asyncio.run(client.stop())
+
+    sdk2 = _FakeSDK()
+
+    async def _boom(agent_id, **kw):
+        raise RuntimeError("api down")
+
+    sdk2.beta.agents.archive = _boom
+    client2 = _make_client(tmp_path, sdk=sdk2, system_prompt="DIFFERENT")
+    asyncio.run(client2.start())  # must not raise
+    asyncio.run(client2.stop())
+    assert len(sdk2.created_agents) == 1
