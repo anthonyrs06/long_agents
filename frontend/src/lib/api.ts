@@ -378,6 +378,51 @@ export interface AgentDetail {
   instances: RunningInstance[];
 }
 
+export interface AgentLiveEvent {
+  seq: number;
+  ts: number;
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface AgentLiveEngine {
+  running: boolean;
+  paused: boolean;
+  mode: string;
+  tick_count: number;
+  last_tick_at: number;
+  frequency_sec: number;
+  agent_key: string;
+  agent_id: string;
+}
+
+export interface AgentManagedState {
+  agent_id?: string;
+  session_id?: string;
+  memory_store_id?: string;
+  environment_id?: string;
+  model?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentLiveResponse {
+  engine: AgentLiveEngine | null;
+  managed: AgentManagedState | null;
+  events: AgentLiveEvent[];
+}
+
+export interface AgentMemoryDocument {
+  path: string;
+  content: string;
+  updated_at: string;
+}
+
+export interface AgentMemoryResponse {
+  available: boolean;
+  documents: AgentMemoryDocument[];
+  error?: string;
+}
+
 export interface SnapshotSummary {
   tick: number;
   timestamp: string;
@@ -841,6 +886,14 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ content }),
     }),
+
+  getAgentLive: (slug: string, sinceSeq = 0) =>
+    apiFetch<AgentLiveResponse>(
+      `/api/v1/agents/${slug}/live${sinceSeq ? `?since_seq=${sinceSeq}` : ""}`,
+    ),
+
+  getAgentMemory: (slug: string) =>
+    apiFetch<AgentMemoryResponse>(`/api/v1/agents/${slug}/memory`),
 
   getAgentSessions: (slug: string) =>
     apiFetch<{ sessions: SessionInfo[] }>(`/api/v1/agents/${slug}/sessions`),

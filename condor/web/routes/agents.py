@@ -1078,6 +1078,101 @@ async def get_experiment(
     return {"content": path.read_text(), "number": exp_num}
 
 
+# ── Live observability ──
+
+
+def _get_anthropic_sdk():
+    """Build an async Anthropic SDK client (separable for tests)."""
+    from anthropic import AsyncAnthropic
+
+    return AsyncAnthropic()
+
+
+def _read_managed_state(agent_dir: Path) -> dict[str, Any] | None:
+    """Read state/managed_agent.json if present."""
+    import json
+
+    path = agent_dir / "state" / "managed_agent.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        log.warning("Unreadable managed state at %s", path)
+        return None
+
+
+@router.get("/{slug}/live")
+async def get_agent_live(
+    slug: str, since_seq: int = 0, user: WebUser = Depends(get_current_user)
+):
+    """Live observability snapshot: engine status, managed identity, event buffer."""
+    from condor.trading_agent import live_feed
+
+    strategy = _get_strategy_by_slug(slug)
+
+    engine_payload: dict[str, Any] | None = None
+    engines = _get_engines_for_slug(slug)
+    if engines:
+        engine = engines[0]
+        info = engine.get_info()
+        engine_payload = {
+            "running": engine.is_running,
+            "paused": info.get("status") == "paused",
+            "mode": info.get("execution_mode", "loop"),
+            "tick_count": info.get("tick_count", 0),
+            "last_tick_at": getattr(engine, "_last_tick_at", 0.0),
+            "frequency_sec": info.get("frequency_sec", 60),
+            "agent_key": info.get("agent_key", ""),
+            "agent_id": info.get("agent_id", ""),
+        }
+
+    return {
+        "engine": engine_payload,
+        "managed": _read_managed_state(strategy.agent_dir),
+        "events": live_feed.get_events(slug, since_seq=since_seq),
+    }
+
+
+@router.get("/{slug}/memory")
+async def get_agent_memory(slug: str, user: WebUser = Depends(get_current_user)):
+    """List managed memory store documents for a claude-managed agent."""
+    strategy = _get_strategy_by_slug(slug)
+    state = _read_managed_state(strategy.agent_dir)
+    store_id = (state or {}).get("memory_store_id")
+    if not store_id:
+        return {"available": False, "documents": []}
+
+    cached = _cache_get(f"memory:{slug}")
+    if cached is not None:
+        return cached
+
+    documents: list[dict[str, Any]] = []
+    try:
+        sdk = _get_anthropic_sdk()
+        memories = sdk.beta.memory_stores.memories
+        async for item in memories.list(store_id, depth=10, order_by="path"):
+            if getattr(item, "type", "") != "memory":
+                continue
+            mem = await memories.retrieve(
+                item.id, memory_store_id=store_id, view="full"
+            )
+            documents.append(
+                {
+                    "path": getattr(mem, "path", ""),
+                    "content": getattr(mem, "content", "") or "",
+                    "updated_at": str(getattr(mem, "updated_at", "") or ""),
+                }
+            )
+    except Exception as e:
+        log.warning("Memory store listing failed for %s: %s", slug, e)
+        return {"available": False, "documents": [], "error": str(e)}
+
+    result = {"available": True, "documents": documents}
+    _cache_set(f"memory:{slug}", result)
+    return result
+
+
 # ── Routines ──
 
 

@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { AgentControls } from "@/components/agent/AgentControls";
+import { AgentLiveFeed } from "@/components/agent/AgentLiveFeed";
 import { AgentMarketStrip } from "@/components/agent/AgentMarketStrip";
+import { AgentMemoryCard } from "@/components/agent/AgentMemoryCard";
 import {
   InstanceCard,
   MarkdownEditor,
@@ -156,6 +158,10 @@ export function AgentDetail() {
               <FileText className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Strategy</span>
             </button>
+            <AgentMemoryCard
+              slug={agent.slug}
+              agentKey={(agent.config.agent_key as string) || ""}
+            />
             <button
               onClick={() => setShowRoutinesBrowser(true)}
               className="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-muted)] transition-all hover:border-[var(--color-primary)]/50 hover:text-[var(--color-primary)]"
@@ -195,6 +201,9 @@ export function AgentDetail() {
           <AgentMarketStrip serverName={serverName} executors={liveExecutors} />
         </div>
       )}
+
+      {/* Live Activity Feed (managed agent + Condor tick lifecycle) */}
+      <AgentLiveFeed slug={agent.slug} />
 
       {/* Live Executor Charts */}
       {hasRunning && chartGroups.length > 0 && (

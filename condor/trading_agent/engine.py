@@ -32,6 +32,7 @@ from condor.acp.managed_agent_client import (
 )
 from condor.acp.pydantic_ai_client import PydanticAIClient, is_pydantic_ai_model
 
+from . import live_feed
 from .core_routines import run_core_routines
 from .journal import JournalManager, next_experiment_number, next_session_number
 from .prompts import build_managed_system_prompt, build_managed_tick_prompt, build_tick_prompt
@@ -180,6 +181,13 @@ class TickEngine:
     # Main loop
     # ------------------------------------------------------------------
 
+    def _emit(self, event_type: str, **payload: Any) -> None:
+        """Push an event to the live observability feed (never raises)."""
+        try:
+            live_feed.emit(self.strategy.slug, event_type, **payload)
+        except Exception:
+            log.debug("Live feed emit failed for %s", self.agent_id, exc_info=True)
+
     async def _loop(self) -> None:
         freq = self.config.get("frequency_sec", 60)
         mode = self.config.get("execution_mode", "loop")
@@ -193,6 +201,7 @@ class TickEngine:
                 except Exception as e:
                     self._last_error = str(e)
                     log.exception("TickEngine %s tick error", self.agent_id)
+                    self._emit("tick_error", error=str(e)[:500])
                     if self.journal:
                         self.journal.append_error(str(e))
                     await self._notify(f"Agent {self.agent_id} tick error: {e}")
@@ -216,6 +225,7 @@ class TickEngine:
                     _engines.pop(self.agent_id, None)
                     return
 
+            self._emit("tick_waiting", next_tick_at=time.time() + freq, frequency_sec=freq)
             try:
                 await asyncio.sleep(freq)
             except asyncio.CancelledError:
@@ -224,6 +234,15 @@ class TickEngine:
     async def _tick(self) -> None:
         self._last_tick_at = time.time()
         mode = self.config.get("execution_mode", "loop")
+
+        tick_num_hint = self.journal.tick_count + 1 if self.journal else 1
+        self._emit(
+            "tick_start",
+            tick=tick_num_hint,
+            mode=mode,
+            agent_id=self.agent_id,
+            agent_key=self.config.get("agent_key") or self.strategy.agent_key,
+        )
 
         # 1. Get API client
         client = await self._get_client()
@@ -260,6 +279,13 @@ class TickEngine:
         core_data_summaries.update(
             await self._collect_core_routine_data(position_open=bool(positions_data))
         )
+        self._emit(
+            "core_data",
+            sections={
+                name: summary.split("\n", 1)[0][:200]
+                for name, summary in core_data_summaries.items()
+            },
+        )
 
         # 3. Read journal context (sessions only)
         learnings = self.journal.read_learnings() if self.journal else ""
@@ -268,8 +294,10 @@ class TickEngine:
 
         # 4. Get risk state (experiments pass None — returns clean state)
         risk_state = self.risk.get_state(self.journal or _NullTracker())
+        self._emit("risk_state", **risk_state.to_dict())
 
         if risk_state.is_blocked and not self.is_experiment:
+            self._emit("tick_blocked", reason=risk_state.block_reason)
             self.journal.append_action(
                 self.journal.tick_count + 1,
                 "tick_blocked",
@@ -326,6 +354,8 @@ class TickEngine:
             )
             self._pending_directives.clear()
 
+        self._emit("prompt_built", chars=len(prompt), tick=next_tick)
+
         # 6. Create a fresh agent client per tick (clean context window)
         acp_client = await self._create_client()
 
@@ -339,6 +369,9 @@ class TickEngine:
                 async for event in self._collect_stream(acp_client, prompt):
                     if isinstance(event, TextChunk):
                         response_chunks.append(event.text)
+                        self._emit("text", text=event.text)
+                    elif isinstance(event, Heartbeat):
+                        self._emit("heartbeat")
                     elif isinstance(event, ToolCallEvent):
                         if event.tool_call_id in tool_call_map:
                             tc = tool_call_map[event.tool_call_id]
@@ -347,6 +380,13 @@ class TickEngine:
                                 tc["name"] = event.title
                             if event.input:
                                 tc["input"] = event.input
+                            self._emit(
+                                "tool_update",
+                                id=event.tool_call_id,
+                                name=tc.get("name", ""),
+                                status=event.status,
+                                input=str(event.input)[:500] if event.input else None,
+                            )
                         else:
                             tc = {
                                 "id": event.tool_call_id,
@@ -358,6 +398,14 @@ class TickEngine:
                                 tc["input"] = event.input
                             tool_calls.append(tc)
                             tool_call_map[event.tool_call_id] = tc
+                            self._emit(
+                                "tool_start",
+                                id=event.tool_call_id,
+                                name=event.title,
+                                status=event.status,
+                                kind=event.kind,
+                                input=str(event.input)[:500] if event.input else None,
+                            )
                     elif isinstance(event, ToolCallUpdate):
                         if event.tool_call_id in tool_call_map:
                             tc = tool_call_map[event.tool_call_id]
@@ -367,14 +415,29 @@ class TickEngine:
                                 tc["name"] = event.title
                             if event.output:
                                 tc["output"] = event.output
+                            self._emit(
+                                "tool_update",
+                                id=event.tool_call_id,
+                                name=tc.get("name", ""),
+                                status=event.status or tc.get("status", ""),
+                                output=str(event.output)[:500] if event.output else None,
+                            )
         except asyncio.TimeoutError:
             log.warning("TickEngine %s: ACP prompt timed out", self.agent_id)
+            self._emit("tick_error", error="LLM prompt timed out after 300s")
             response_chunks.append("(timed out)")
         finally:
             await acp_client.stop()
 
         response_text = "".join(response_chunks)
         tick_duration = time.time() - self._last_tick_at
+        self._emit(
+            "tick_done",
+            tick=next_tick,
+            duration_sec=round(tick_duration, 2),
+            tool_count=len(tool_calls),
+            response_excerpt=response_text[:300],
+        )
 
         from datetime import datetime, timezone
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")

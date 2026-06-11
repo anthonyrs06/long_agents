@@ -140,6 +140,78 @@ def test_engine_no_core_routines_returns_empty(monkeypatch):
     assert out == {}
 
 
+def test_tick_emits_live_feed_events(monkeypatch, tmp_path):
+    """A full dry-run tick emits lifecycle, text, and tool events to the live feed."""
+    from types import SimpleNamespace
+
+    from condor.acp.client import PromptDone, TextChunk, ToolCallEvent, ToolCallUpdate
+    from condor.trading_agent import live_feed
+    import condor.trading_agent.engine as engine_mod
+    import condor.trading_agent.journal as journal_mod
+
+    _install_fake_handlers(monkeypatch)
+    live_feed.reset()
+
+    engine = _make_engine({"agent_key": "claude-managed"})
+
+    # Fake Hummingbot client + providers
+    async def fake_get_client(self):
+        return object()
+
+    class _FakeRegistry:
+        async def run_core_providers(self, client, config, agent_id=""):
+            return {
+                "executors": SimpleNamespace(data={}, summary="Active Executors: none"),
+                "positions": SimpleNamespace(data={"positions": []}, summary="no open positions"),
+            }
+
+    monkeypatch.setattr(engine_mod.TickEngine, "_get_client", fake_get_client)
+    engine.provider_registry = _FakeRegistry()
+    engine._cached_routines_section = ""
+    monkeypatch.setattr(journal_mod, "save_experiment_snapshot", lambda **kw: None)
+
+    # Fake LLM client streaming a scripted turn
+    class _FakeLLM:
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def prompt_stream(self, prompt):
+            yield ToolCallEvent(tool_call_id="t1", title="manage_routines", status="in_progress", kind="mcp")
+            yield ToolCallUpdate(tool_call_id="t1", status="completed", output="REGIME: CHOP")
+            yield TextChunk(text="FLAT — chop gate.")
+            yield PromptDone(stop_reason="end_turn")
+
+    async def fake_create_client(self):
+        return _FakeLLM()
+
+    monkeypatch.setattr(engine_mod.TickEngine, "_create_client", fake_create_client)
+
+    asyncio.run(engine._tick())
+
+    events = live_feed.get_events(engine.strategy.slug)
+    types = [e["type"] for e in events]
+    assert types[0] == "tick_start"
+    assert "core_data" in types
+    assert "risk_state" in types
+    assert "tool_start" in types
+    assert "tool_update" in types
+    assert "text" in types
+    assert types[-1] == "tick_done"
+
+    start = next(e for e in events if e["type"] == "tick_start")
+    assert start["mode"] == "dry_run"
+    assert start["agent_id"] == engine.agent_id
+
+    tool = next(e for e in events if e["type"] == "tool_start")
+    assert tool["name"] == "manage_routines"
+    done = next(e for e in events if e["type"] == "tick_done")
+    assert "FLAT" in done["response_excerpt"]
+    assert done["duration_sec"] >= 0
+
+
 def test_managed_tick_prompt_includes_routine_core_data():
     prompt = build_managed_tick_prompt(
         config={"execution_mode": "loop"},

@@ -112,6 +112,20 @@ export function useCondorWebSocket(
             },
           );
         }
+      } else if (prefix === "agent_live") {
+        const slug = channel.split(":")[1];
+        if (slug) {
+          const ev = data as { seq: number };
+          queryClient.setQueryData(
+            ["agent-live", slug],
+            (old: { seq: number }[] | undefined) => {
+              const arr = old ?? [];
+              if (arr.some((e) => e.seq === ev.seq)) return arr;
+              const next = [...arr, ev];
+              return next.length > 400 ? next.slice(next.length - 400) : next;
+            },
+          );
+        }
       } else if (prefix === "orderbook") {
         const parts = channel.split(":");
         if (parts.length >= 4) {
