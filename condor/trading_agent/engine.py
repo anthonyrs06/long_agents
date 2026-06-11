@@ -32,6 +32,7 @@ from condor.acp.managed_agent_client import (
 )
 from condor.acp.pydantic_ai_client import PydanticAIClient, is_pydantic_ai_model
 
+from .core_routines import run_core_routines
 from .journal import JournalManager, next_experiment_number, next_session_number
 from .prompts import build_managed_system_prompt, build_managed_tick_prompt, build_tick_prompt
 from .risk import RiskEngine, RiskLimits, auto_approve_with_risk_check
@@ -249,6 +250,17 @@ class TickEngine:
             name: result.summary for name, result in skill_results.items()
         }
 
+        # 2b. Run configured core routines (regime/market data pushed per tick
+        # so the LLM decides from full evidence instead of fetching via tools)
+        positions_data = (
+            positions_result.data.get("positions")
+            if positions_result and isinstance(positions_result.data, dict)
+            else None
+        ) or []
+        core_data_summaries.update(
+            await self._collect_core_routine_data(position_open=bool(positions_data))
+        )
+
         # 3. Read journal context (sessions only)
         learnings = self.journal.read_learnings() if self.journal else ""
         recent_decisions = self.journal.get_recent_decisions(count=3) if self.journal else ""
@@ -440,6 +452,18 @@ class TickEngine:
     # ------------------------------------------------------------------
     # Client factory
     # ------------------------------------------------------------------
+
+    async def _collect_core_routine_data(self, position_open: bool) -> dict[str, str]:
+        """Run config['core_routines'] and return their prompt summaries."""
+        entries = self.config.get("core_routines") or []
+        if not entries:
+            return {}
+        return await run_core_routines(
+            entries,
+            self.strategy.agent_dir,
+            self.chat_id,
+            position_open=position_open,
+        )
 
     async def _create_client(self) -> "ACPClient | PydanticAIClient | ManagedAgentClient":
         """Build an ACP, PydanticAI, or ManagedAgent client (does NOT start it)."""

@@ -10,6 +10,13 @@ default_config:
   execution_mode: dry_run
   frequency_sec: 45
   total_amount_quote: 1000
+  core_routines:
+    - regime_radar
+    - name: market_snapshot
+      config:
+        candle_table_bars: 10
+    - name: position_health
+      when: position_open
   risk_limits:
     max_position_size_quote: 30000
     max_open_executors: 1
@@ -37,16 +44,24 @@ The win condition is a high win rate through ruthless selectivity, not trade fre
 
 ## Workflow (every tick, in this order)
 
-1. **Regime gate** — run the `regime_radar` routine:
-   `manage_routines(action="run", name="regime_radar", strategy_id="2691910931cd", config={})`
-   - If `REGIME: CHOP` or `REGIME: VOLATILE_NO_TREND` and you are FLAT: journal one action entry ("FLAT — regime gate: <verdict>") and STOP. Do not fetch more data.
+Your data arrives IN the tick message — do not re-fetch it:
+
+- `[CORE DATA - regime_radar]` — regime verdict + confidence + trend metrics (every tick)
+- `[CORE DATA - market_snapshot]` — price, momentum, book, slippage, funding, indicators (every tick)
+- `[CORE DATA - position_health]` — barrier distances and PnL trajectory (only when a position is open)
+- `[CORE DATA - executors]` / `[CORE DATA - positions]` — your live executor and position state
+
+Each tick:
+
+1. **Regime gate** — read the `regime_radar` verdict in [CORE DATA].
+   - If `REGIME: CHOP` or `REGIME: VOLATILE_NO_TREND` and you are FLAT: journal one action entry ("FLAT — regime gate: <verdict>") and STOP. The gate is hard — extra data in the snapshot is evidence for your memory, never a reason to override the gate.
    - If you HAVE an open position, continue to step 3 regardless of regime (you must manage the exit).
-2. **Market snapshot** — run `market_snapshot`:
-   `manage_routines(action="run", name="market_snapshot", strategy_id="2691910931cd", config={})`
-3. **Position check** — if [CORE DATA] shows an open position or executor, run `position_health`:
-   `manage_routines(action="run", name="position_health", strategy_id="2691910931cd", config={})`
+2. **Read the snapshot** — entry filters below use `market_snapshot` numbers from [CORE DATA].
+3. **Position check** — if a position is open, read `position_health` in [CORE DATA].
 4. Decide LONG / SHORT / FLAT / HOLD using the decision logic below.
 5. Journal exactly one action entry; add a learning only if genuinely new.
+
+If a [CORE DATA] section shows "(core routine ... failed)" or is missing, treat it as missing data: stay FLAT (or manage the open position conservatively) and journal the gap. `manage_routines(action="run", ...)` remains available if you need a mid-tick re-check (e.g. confirming a regime flip before an early exit), but do not use it to re-fetch data you already have.
 
 ## Decision Logic
 
@@ -178,6 +193,13 @@ memory, and curating it is part of the job.
     that actually held, funding patterns, time-of-day effects).
 - **After every closed position**: update `playbooks.md` (win) or `mistakes.md`
   (loss) with concise, dated, numeric entries.
+- **Gate near-misses**: you now see the full market snapshot even on gated
+  FLAT ticks. When the gate said CHOP but the snapshot showed a strong move
+  brewing (or vice versa: TRENDING verdict into an immediate fade), log one
+  dated line to `regimes.md` with the verdict, confidence, ADX, and what
+  price did next tick. This is the evidence base for judging whether the
+  gate thresholds are calibrated — collect it, but NEVER override the gate
+  in the moment.
 - **Session end / circuit breaker**: write a 3-line session retro to
   `regimes.md`.
 - Memory does NOT replace the journal. Journal entries via

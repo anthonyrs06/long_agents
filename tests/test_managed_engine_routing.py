@@ -93,6 +93,69 @@ def test_managed_system_prompt_live_mode():
     assert "manage_executors" in system
 
 
+def test_agent_config_accepts_core_routines():
+    from condor.trading_agent.config import AgentConfig
+
+    cfg = AgentConfig.from_dict({
+        "core_routines": [
+            "regime_radar",
+            {"name": "position_health", "when": "position_open"},
+        ]
+    })
+    assert cfg.core_routines[0] == "regime_radar"
+    assert cfg.core_routines[1]["when"] == "position_open"
+    assert AgentConfig.from_dict({}).core_routines == []
+
+
+def test_engine_collects_core_routine_data(monkeypatch):
+    _install_fake_handlers(monkeypatch)
+    engine = _make_engine({
+        "agent_key": "claude-managed",
+        "core_routines": ["regime_radar", {"name": "position_health", "when": "position_open"}],
+    })
+
+    captured = {}
+
+    async def fake_run(entries, agent_dir, chat_id, *, position_open=False, **kw):
+        captured.update(
+            entries=entries, agent_dir=agent_dir, chat_id=chat_id, position_open=position_open
+        )
+        return {"regime_radar": "REGIME: CHOP (confidence 0.10)"}
+
+    import condor.trading_agent.engine as engine_mod
+    monkeypatch.setattr(engine_mod, "run_core_routines", fake_run)
+
+    out = asyncio.run(engine._collect_core_routine_data(position_open=True))
+    assert out == {"regime_radar": "REGIME: CHOP (confidence 0.10)"}
+    assert captured["entries"][0] == "regime_radar"
+    assert captured["position_open"] is True
+    assert captured["chat_id"] == 0
+    assert str(captured["agent_dir"]).endswith("managed_routing_test_agent_nonexistent")
+
+
+def test_engine_no_core_routines_returns_empty(monkeypatch):
+    _install_fake_handlers(monkeypatch)
+    engine = _make_engine({"agent_key": "claude-managed"})
+    out = asyncio.run(engine._collect_core_routine_data(position_open=False))
+    assert out == {}
+
+
+def test_managed_tick_prompt_includes_routine_core_data():
+    prompt = build_managed_tick_prompt(
+        config={"execution_mode": "loop"},
+        core_data={
+            "executors": "No active executors.",
+            "regime_radar": "REGIME: TRENDING_UP (confidence 0.62)",
+            "market_snapshot": "last_close: 62000.00",
+        },
+        learnings="",
+        risk_state={"total_exposure": 0, "executor_count": 0, "is_blocked": False},
+    )
+    assert "[CORE DATA - regime_radar]" in prompt
+    assert "REGIME: TRENDING_UP" in prompt
+    assert "[CORE DATA - market_snapshot]" in prompt
+
+
 def test_managed_tick_prompt_is_lean():
     """Per-tick message excludes static content that lives in the system prompt."""
     prompt = build_managed_tick_prompt(

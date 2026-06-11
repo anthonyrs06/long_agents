@@ -29,6 +29,14 @@ class AgentConfig(BaseModel):
     trading_context: str = Field(default="", description="Natural language session context that guides the agent's trading decisions")
     execution_mode: Literal["dry_run", "run_once", "loop"] = Field(default="loop", description="Execution mode: dry_run (simulate), run_once (single live tick), loop (continuous)")
     max_ticks: int = Field(default=0, description="Max ticks before auto-stop; 0 = unlimited")
+    core_routines: list[str | dict] = Field(
+        default_factory=list,
+        description=(
+            "Routines run engine-side every tick and pushed into the prompt as "
+            "[CORE DATA - name]. Entries: routine name, or "
+            "{name, config, when: position_open}."
+        ),
+    )
     risk_limits: RiskLimitsConfig = Field(default_factory=RiskLimitsConfig)
 
     def to_engine_dict(self) -> dict[str, Any]:
