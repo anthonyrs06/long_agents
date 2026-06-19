@@ -343,6 +343,10 @@ def build_mcp_servers_for_session(
             "--username", server["username"],
             "--password", server["password"],
             "--server-name", server_name,
+            # Transport-layer execution_mode enforcement: dry_run refuses
+            # mutating exchange calls at the MCP server (real sandbox), so the
+            # permission callback is defense-in-depth, not the only safeguard.
+            "--execution-mode", execution_mode,
         ],
         "env": [],
     }
@@ -391,6 +395,7 @@ def build_mcp_servers_for_agent(
             "--username", server["username"],
             "--password", server["password"],
             "--server-name", server_name,
+            "--execution-mode", execution_mode,
         ],
         "env": [],
     }

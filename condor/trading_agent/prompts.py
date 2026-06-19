@@ -91,7 +91,29 @@ TOOL_PRELOAD_DRY_RUN = (
 _CONFIG_EXCLUDE = {
     "trading_context", "risk_limits",  # shown in dedicated sections
     "agent_key", "server_name", "frequency_sec", "execution_mode", "model",
+    "margin_quote", "leverage",  # shown in [SIZING]
 }
+
+
+def build_sizing_section(config: dict[str, Any]) -> str:
+    """Render [SIZING] from margin_quote x leverage. Empty when margin unset."""
+    try:
+        margin = float(config.get("margin_quote", 0) or 0)
+        leverage = max(int(config.get("leverage", 1) or 1), 1)
+    except (TypeError, ValueError):
+        return ""
+    if margin <= 0:
+        return ""
+    notional = margin * leverage
+    return "\n".join([
+        "[SIZING]",
+        f"Margin per trade: ${margin:,.2f}",
+        f"Leverage: {leverage}x",
+        f"Notional per trade: ${notional:,.2f} (margin x leverage)",
+        f"Executor sizing: amount = {notional:.2f} / last_close (BASE units, 6 decimals); pass leverage={leverage}.",
+        f"Price-move conversion: X% on margin = X/{leverage}% price move "
+        f"(e.g. +10% on margin = {10 / leverage:.4f}% price).",
+    ])
 
 MANAGED_TOOLS_NOTE = """\
 TOOLS:
@@ -164,6 +186,7 @@ def build_managed_tick_prompt(
     agent_id: str = "",
     summary: str = "",
     recent_decisions: str = "",
+    extra_sections: list[str] | None = None,
 ) -> str:
     """Build the lean per-tick message for a Claude Managed Agent.
 
@@ -215,8 +238,23 @@ def build_managed_tick_prompt(
         f"Status: {'BLOCKED - ' + rs.get('block_reason', '') if rs.get('is_blocked') else 'ACTIVE'}",
     ]))
 
+    sizing = build_sizing_section(config)
+    if sizing:
+        sections.append(sizing)
+
     for name, data_summary in core_data.items():
         sections.append(f"[CORE DATA - {name}]\n{data_summary}")
+
+    if extra_sections:
+        sections.extend(extra_sections)
+
+    from .prompt_helpers import (
+        trim_learnings_for_managed,
+        trim_recent_decisions_for_managed,
+    )
+
+    learnings = trim_learnings_for_managed(learnings)
+    recent_decisions = trim_recent_decisions_for_managed(recent_decisions)
 
     if learnings:
         sections.append(
@@ -225,9 +263,54 @@ def build_managed_tick_prompt(
     if summary:
         sections.append(f"[CURRENT STATUS]\n{summary}")
     if recent_decisions:
-        sections.append(f"[RECENT DECISIONS — last 3 snapshots]\n{recent_decisions}")
+        sections.append(f"[RECENT DECISIONS — last 5 entries]\n{recent_decisions}")
 
     return "\n\n".join(sections)
+
+
+def build_tick_enrichments(
+    config: dict[str, Any],
+    core_data: dict[str, str],
+    *,
+    position_open: bool,
+    regime_info: dict[str, Any] | None = None,
+    regime_unchanged: bool = False,
+    conflict_streak: int = 0,
+) -> list[str]:
+    """Dynamic per-tick sections: SL guidance, regime, armed-entry, position rules."""
+    from .prompt_helpers import (
+        build_armed_entry_reminder,
+        build_position_rules_section,
+        build_regime_conflict_section,
+        build_sl_guidance_section,
+        detect_tt_regime,
+    )
+
+    sections: list[str] = []
+    snapshot = core_data.get("market_snapshot", "")
+    tt = core_data.get("target_trend", "")
+
+    if snapshot:
+        sections.append(build_sl_guidance_section(config, snapshot))
+
+    info = regime_info if regime_info is not None else detect_tt_regime(tt, snapshot)
+    conflict_block = build_regime_conflict_section(
+        info,
+        regime_unchanged=regime_unchanged,
+        conflict_streak=conflict_streak,
+    )
+    if conflict_block:
+        sections.append(conflict_block)
+
+    armed_reminder = build_armed_entry_reminder(tt)
+    if armed_reminder:
+        sections.append(armed_reminder)
+
+    pos_rules = build_position_rules_section(position_open)
+    if pos_rules:
+        sections.append(pos_rules)
+
+    return sections
 
 
 def _build_routines_section(strategy: Strategy) -> str:
@@ -353,6 +436,11 @@ def build_tick_prompt(
         f"Status: {'BLOCKED - ' + rs.get('block_reason', '') if rs.get('is_blocked') else 'ACTIVE'}",
     ]
     sections.append("\n".join(risk_lines))
+
+    # Sizing (margin x leverage), when configured
+    sizing = build_sizing_section(config)
+    if sizing:
+        sections.append(sizing)
 
     # Core skill data (pre-computed)
     for name, data_summary in core_data.items():

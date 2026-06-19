@@ -111,8 +111,14 @@ async def run_core_routines(
     *,
     position_open: bool = False,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    shared_config: dict | None = None,
 ) -> dict[str, str]:
     """Run the configured core routines concurrently.
+
+    ``shared_config`` provides defaults merged under every routine's config
+    (per-entry config wins). Routines whose Config lacks a key silently
+    ignore it (pydantic default extra='ignore'). Used to propagate sizing
+    (notional_quote, leverage) from agent config without per-routine wiring.
 
     Returns {routine_name: summary_text}. Failures never raise -- they come
     back as "(core routine X failed: ...)" summaries so a data outage reads
@@ -125,6 +131,8 @@ async def run_core_routines(
             continue
         if when == "position_open" and not position_open:
             continue
+        if shared_config:
+            config = {**shared_config, **config}
         selected.append((name, config))
 
     if not selected:

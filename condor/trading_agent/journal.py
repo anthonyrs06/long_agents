@@ -666,7 +666,16 @@ class JournalManager:
         reasoning: str,
         risk_note: str = "",
     ) -> None:
-        """Record an action in the Decisions section."""
+        """Record an action in the Decisions section.
+
+        When tick is falsy (LLMs sometimes omit the param), infer it from a
+        "Tick N:" text prefix, falling back to the in-progress tick number —
+        a literal #0 makes the UI mislabel healthy entries as errors.
+        """
+        self._warn_if_exit_missing_tags(action)
+        if not tick:
+            m = re.match(r"\s*tick\s*#?\s*(\d+)\s*:", action, re.IGNORECASE)
+            tick = int(m.group(1)) if m else self._tick_count + 1
         now = datetime.now(timezone.utc).strftime("%H:%M")
         parts = [f"- **#{tick}** ({now}) {action}"]
         if reasoning:
@@ -691,6 +700,39 @@ class JournalManager:
             if len(ra_lines) > 10:
                 ra_lines = ra_lines[-10:]
             self._replace_section("Recent Actions", "\n".join(ra_lines))
+
+    @staticmethod
+    def _warn_if_exit_missing_tags(text: str) -> None:
+        """Log when an EXIT journal line omits required outcome tags."""
+        upper = text.upper()
+        if "EXIT" not in upper and "STOP" not in upper:
+            return
+        if "outcome=" not in text.lower():
+            log.warning(
+                "Journal EXIT entry missing outcome= tag (expected TP|SL|DISCRETIONARY): %s",
+                text[:120],
+            )
+
+    def append_trade_closed(
+        self,
+        tick: int,
+        *,
+        prev_open: int,
+        new_open: int,
+        pnl: float = 0.0,
+    ) -> None:
+        """Structured post-close line when open executor count drops."""
+        now = datetime.now(timezone.utc).strftime("%H:%M")
+        line = (
+            f"- **#{tick}** ({now}) TRADE_CLOSED open_count {prev_open}->{new_open} "
+            f"session_pnl=${pnl:+.2f} — grade outcome in journal (TP|SL|DISCRETIONARY)"
+        )
+        section = self._get_section("Decisions")
+        lines = [l for l in section.splitlines() if l.strip()]
+        lines.append(line)
+        if len(lines) > 20:
+            lines = lines[-20:]
+        self._replace_section("Decisions", "\n".join(lines))
 
     def append_error(self, error: str) -> None:
         """Append an error as a decision entry."""

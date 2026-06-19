@@ -23,6 +23,11 @@ __all__ = [
     "volume_aggression",
     "percentile_rank",
     "classify_regime",
+    "target_trend",
+    "target_trend_series",
+    "target_trend_flip_proximity",
+    "drop_unconfirmed_candle",
+    "TT_MIN_BARS",
 ]
 
 
@@ -256,3 +261,293 @@ def classify_regime(
 
     # Weak/ambiguous trend (ADX 20-25 or chop 50-61.8): stay out
     return "CHOP", 0.3
+
+
+# ---------------------------------------------------------------------------
+# Target Trend (Big Beluga) — pure-python port of hummingbot-api's
+# bots/controllers/directional_trading/target_trend.py (Pine Script v5).
+# ---------------------------------------------------------------------------
+
+_TT_ATR_LENGTH = 200
+_TT_ATR_SMOOTH = 200
+_TT_ATR_SCALE = 0.8
+
+# Minimum confirmed bars before the band channel has a value
+TT_MIN_BARS = _TT_ATR_LENGTH + _TT_ATR_SMOOTH
+
+
+def target_trend_series(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    length: int = 10,
+) -> dict | None:
+    """Full per-bar Target Trend series from OHLC (oldest first).
+
+    Same Pine v5 semantics as :func:`target_trend` but returns the whole
+    channel so the indicator can be drawn on a chart. Returns None when
+    history < TT_MIN_BARS, else a dict:
+        sma_high / sma_low: list[float | None] channel lines per bar
+            (None until the 400-bar warm-up fills)
+        band: list[float | None] half-channel width per bar
+        trend: list[int] per-bar state — 1 bullish / -1 bearish / 0 no regime
+        signals: list[dict] discrete flips (excluding the first-ever flip):
+            {"index": i, "type": "buy" | "sell", "price": band line at i}
+        last_signal_up / last_signal_dn: flip signal fired on the latest bar
+        flip_index: index of the most recent trend flip (None if never)
+        trend_state: internal Pine state (1.0 bull / 0.0 bear / None) for the
+            latest bar — used to derive the scalar summary
+    """
+    n = len(closes)
+    if n < TT_MIN_BARS or len(highs) != n or len(lows) != n:
+        return None
+
+    # True range with Pine's first-bar convention (high - low on bar 0)
+    trs = [highs[0] - lows[0]]
+    trs += _true_ranges(highs, lows, closes)
+
+    # RMA ATR(200), na until the window fills
+    atr_series: list[float | None] = [None] * n
+    alpha = 1.0 / _TT_ATR_LENGTH
+    rma = trs[0]
+    for i in range(1, n):
+        rma = rma + (trs[i] - rma) * alpha
+        if i >= _TT_ATR_LENGTH - 1:
+            atr_series[i] = rma
+
+    # band = sma(atr, 200) * 0.8 — needs 200 non-na ATR values
+    band_series: list[float | None] = [None] * n
+    window_sum = 0.0
+    window_count = 0
+    for i in range(n):
+        a = atr_series[i]
+        if a is None:
+            continue
+        window_sum += a
+        window_count += 1
+        if window_count > _TT_ATR_SMOOTH:
+            old = atr_series[i - _TT_ATR_SMOOTH]
+            window_sum -= old  # type: ignore[operator]
+            window_count -= 1
+        if window_count == _TT_ATR_SMOOTH:
+            band_series[i] = (window_sum / _TT_ATR_SMOOTH) * _TT_ATR_SCALE
+
+    # Channel lines: SMA(length) of highs/lows shifted by the band
+    sma_high: list[float | None] = [None] * n
+    sma_low: list[float | None] = [None] * n
+    for i in range(length - 1, n):
+        b = band_series[i]
+        if b is None:
+            continue
+        sma_high[i] = sum(highs[i - length + 1 : i + 1]) / length + b
+        sma_low[i] = sum(lows[i - length + 1 : i + 1]) / length - b
+
+    # Trend state machine: na until the first cross; first flip = no signal
+    trend: float | None = None
+    trend_per_bar: list[int] = [0] * n
+    flip_index: int | None = None
+    signals: list[dict] = []
+    last_signal_up = False
+    last_signal_dn = False
+    for i in range(1, n):
+        if sma_high[i] is None or sma_high[i - 1] is None:
+            trend_per_bar[i] = 0 if trend is None else (1 if trend == 1.0 else -1)
+            continue
+        cross_up = closes[i] > sma_high[i] and closes[i - 1] <= sma_high[i - 1]
+        cross_dn = closes[i] < sma_low[i] and closes[i - 1] >= sma_low[i - 1]
+
+        signal_up = False
+        signal_dn = False
+        if cross_up:
+            signal_up = trend == 0.0
+            if trend != 1.0:
+                flip_index = i
+                if signal_up:
+                    signals.append({"index": i, "type": "buy", "price": sma_low[i]})
+            trend = 1.0
+        elif cross_dn:
+            signal_dn = trend == 1.0
+            if trend != 0.0:
+                flip_index = i
+                if signal_dn:
+                    signals.append({"index": i, "type": "sell", "price": sma_high[i]})
+            trend = 0.0
+
+        trend_per_bar[i] = 0 if trend is None else (1 if trend == 1.0 else -1)
+
+        if i == n - 1:
+            last_signal_up = signal_up
+            last_signal_dn = signal_dn
+
+    return {
+        "sma_high": sma_high,
+        "sma_low": sma_low,
+        "band": band_series,
+        "trend": trend_per_bar,
+        "signals": signals,
+        "last_signal_up": last_signal_up,
+        "last_signal_dn": last_signal_dn,
+        "flip_index": flip_index,
+        "trend_state": trend,
+    }
+
+
+def target_trend(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    length: int = 10,
+) -> dict | None:
+    """Latest Target Trend state from OHLC series (oldest first).
+
+    Pine semantics preserved from the reference port: ATR is an RMA
+    (alpha=1/200) treated as na until the window fills, the band is
+    sma(atr, 200) * 0.8, trend is undefined until the first cross, and the
+    first-ever flip emits no signal. Derived from :func:`target_trend_series`.
+
+    Returns None when history < TT_MIN_BARS, else a dict:
+        trend: 1 bullish / -1 bearish / 0 no regime yet
+        bars_since_flip: bars since the trend last flipped (0 = this bar),
+            None when trend == 0
+        band: active band line (sma_low when bullish, sma_high when bearish),
+            None when trend == 0
+        close_vs_band_pct: signed distance from close to band, % of band
+        signal_up / signal_dn: flip signal fired on the latest bar
+        sma_high / sma_low: current channel lines
+        close: latest close
+    """
+    s = target_trend_series(highs, lows, closes, length)
+    if s is None:
+        return None
+
+    n = len(closes)
+    sma_high = s["sma_high"]
+    sma_low = s["sma_low"]
+    trend_state = s["trend_state"]
+
+    if trend_state is None:
+        result_trend = 0
+        band = None
+        bars_since_flip = None
+        close_vs_band_pct = None
+    else:
+        result_trend = 1 if trend_state == 1.0 else -1
+        band = sma_low[-1] if result_trend == 1 else sma_high[-1]
+        flip_index = s["flip_index"]
+        bars_since_flip = (n - 1 - flip_index) if flip_index is not None else None
+        close_vs_band_pct = (
+            (closes[-1] - band) / band * 100.0 if band else None
+        )
+
+    return {
+        "trend": result_trend,
+        "bars_since_flip": bars_since_flip,
+        "band": band,
+        "close_vs_band_pct": close_vs_band_pct,
+        "signal_up": s["last_signal_up"],
+        "signal_dn": s["last_signal_dn"],
+        "sma_high": sma_high[-1],
+        "sma_low": sma_low[-1],
+        "close": closes[-1],
+    }
+
+
+def target_trend_flip_proximity(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    live_price: float,
+    length: int = 10,
+    lookback: int = 3,
+) -> dict | None:
+    """Lead-up-to-flip read: how close ``live_price`` is to flipping the trend.
+
+    The Target Trend regime flips when a confirmed close crosses the opposite
+    channel line (``close > sma_high`` -> bullish, ``close < sma_low`` ->
+    bearish). Within a forming bar those lines are fixed reference levels, so
+    ``live_price`` vs the relevant line is a clean "distance to flip". This is
+    advisory/provisional: a live cross can un-cross before the bar confirms.
+
+    Returns None when history < TT_MIN_BARS (or channel not yet warmed), else:
+        trend: current confirmed trend (1 bull / -1 bear / 0 no regime)
+        expected_flip_dir: "buy" | "sell" -- which way a confirmed cross flips
+        trigger_line: the channel line a flip must cross
+        live_dist_pct: signed distance of live_price to trigger_line, % of line
+            (>0 means live_price is above the line)
+        provisional_cross: bool -- live_price has crossed the trigger in the
+            flip direction this (unconfirmed) bar
+        approach_velocity_pct: average per-bar reduction in |distance to the
+            trigger line| over the last ``lookback`` confirmed bars
+            (>0 = closing in on the flip, <0 = pulling away); None if unknown
+    """
+    s = target_trend_series(highs, lows, closes, length)
+    if s is None:
+        return None
+    sma_high = s["sma_high"]
+    sma_low = s["sma_low"]
+    trend = s["trend"]
+    hi = sma_high[-1]
+    lo = sma_low[-1]
+    if hi is None or lo is None:
+        return None
+
+    cur = trend[-1]
+    if cur == 1:  # bullish -> watch for a SELL flip (close below sma_low)
+        trigger, expected = lo, "sell"
+    elif cur == -1:  # bearish -> watch for a BUY flip (close above sma_high)
+        trigger, expected = hi, "buy"
+    else:  # no regime yet -> watch the nearer boundary
+        if abs(live_price - hi) <= abs(live_price - lo):
+            trigger, expected = hi, "buy"
+        else:
+            trigger, expected = lo, "sell"
+
+    live_dist_pct = (live_price - trigger) / trigger * 100.0 if trigger else None
+    provisional_cross = (
+        live_price > trigger if expected == "buy" else live_price < trigger
+    )
+
+    # Velocity: is the confirmed close closing in on the trigger line?
+    line = sma_high if expected == "buy" else sma_low
+    approach_velocity_pct: float | None = None
+    j = len(closes) - 1
+    k = j - lookback
+    if k >= 0 and line[j] and line[k]:
+        dist_now = abs(closes[j] - line[j]) / line[j] * 100.0
+        dist_prev = abs(closes[k] - line[k]) / line[k] * 100.0
+        approach_velocity_pct = (dist_prev - dist_now) / lookback
+
+    return {
+        "trend": cur,
+        "expected_flip_dir": expected,
+        "trigger_line": trigger,
+        "live_dist_pct": live_dist_pct,
+        "provisional_cross": provisional_cross,
+        "approach_velocity_pct": approach_velocity_pct,
+    }
+
+
+def drop_unconfirmed_candle(
+    candles: list[dict],
+    interval_seconds: int,
+    now: float | None = None,
+) -> list[dict]:
+    """Pine barstate.isconfirmed: drop the last candle if it is still open.
+
+    Expects normalized candles with a "ts" key (seconds or milliseconds).
+    """
+    if not candles or not interval_seconds:
+        return candles
+    if now is None:
+        import time
+
+        now = time.time()
+    try:
+        ts = float(candles[-1].get("ts") or 0)
+    except (TypeError, ValueError):
+        return candles
+    if ts > 1e12:  # milliseconds
+        ts /= 1000.0
+    if ts + interval_seconds > now:
+        return candles[:-1]
+    return candles

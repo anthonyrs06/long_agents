@@ -45,6 +45,11 @@ class ExecutorsProvider(BaseProvider):
                 else f"Active Executors: none running (agent: {agent_id})"
             )
         ]
+        if perf.orphan_count:
+            lines.append(
+                f"  ({perf.orphan_count} stale executor(s) excluded — entry_price=0; "
+                "manual cleanup recommended)"
+            )
         for r in running:
             side = r.get("side") or ""
             lines.append(
@@ -73,6 +78,8 @@ class ExecutorsProvider(BaseProvider):
                 "open_count": perf.open_count,
                 "closed_count": perf.closed_count,
                 "win_rate": perf.win_rate,
+                "orphan_count": perf.orphan_count,
+                "orphan_ids": perf.orphan_ids,
             },
             summary="\n".join(lines),
         )

@@ -166,6 +166,7 @@ class StartAgentRequest(BaseModel):
     trading_context: str = ""
     chat_id: int = 0  # Telegram chat for notifications (0 = web-launched, no chat)
     user_id: int | None = None  # Override user_id (for internal/MCP calls)
+    confirm_live: bool = False  # Required when execution_mode=loop (live trading)
 
 
 # ── Helpers ──
@@ -629,6 +630,10 @@ async def get_agent(slug: str, user: WebUser = Depends(get_current_user)):
     from condor.trading_agent.config import load_full_config
 
     config_dict = load_full_config(agent_dir, strategy.default_config)
+    # Strategy-level agent_key (agent.md frontmatter) is the effective default
+    # when config doesn't override it — same fallback TickEngine uses.
+    if not config_dict.get("agent_key"):
+        config_dict["agent_key"] = strategy.agent_key
 
     # Read learnings
     learnings_path = agent_dir / "learnings.md"
@@ -868,6 +873,16 @@ async def start_agent(
         config_dict["trading_context"] = req.trading_context
     elif not config_dict.get("trading_context") and strategy.default_trading_context:
         config_dict["trading_context"] = strategy.default_trading_context
+
+    execution_mode = config_dict.get("execution_mode", "loop")
+    if execution_mode == "loop" and not req.confirm_live:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Live trading (execution_mode=loop) requires confirm_live=true. "
+                "Use execution_mode=dry_run for paper trading."
+            ),
+        )
 
     new_engine = TickEngine(
         strategy=strategy,

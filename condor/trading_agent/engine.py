@@ -35,7 +35,12 @@ from condor.acp.pydantic_ai_client import PydanticAIClient, is_pydantic_ai_model
 from . import live_feed
 from .core_routines import run_core_routines
 from .journal import JournalManager, next_experiment_number, next_session_number
-from .prompts import build_managed_system_prompt, build_managed_tick_prompt, build_tick_prompt
+from .prompts import (
+    build_managed_system_prompt,
+    build_managed_tick_prompt,
+    build_tick_enrichments,
+    build_tick_prompt,
+)
 from .risk import RiskEngine, RiskLimits, auto_approve_with_risk_check
 from .strategy import Strategy
 from .providers import ProviderRegistry
@@ -44,6 +49,10 @@ log = logging.getLogger(__name__)
 
 # Module-level registry of running engines
 _engines: dict[str, "TickEngine"] = {}
+
+# After this many consecutive tick timeouts, rotate the managed session
+# (wedged hosted sessions otherwise dead-loop silently) and alert the user.
+ROTATE_AFTER_CONSECUTIVE_TIMEOUTS = 3
 
 
 class _NullTracker:
@@ -88,6 +97,14 @@ class TickEngine:
     _last_skill_data: dict[str, Any] = field(default_factory=dict, init=False)
     _pending_directives: list[str] = field(default_factory=list, init=False)
     _cached_routines_section: str | None = field(default=None, init=False, repr=False)
+    _consecutive_timeouts: int = field(default=0, init=False)
+    _last_regime: str = field(default="", init=False)
+    _conflict_streak: int = field(default=0, init=False)
+    _prev_open_count: int = field(default=0, init=False)
+    _last_tick_duration_sec: float = field(default=0.0, init=False)
+    _min_sl_fraction: float = field(default=0.0, init=False)
+    _startup_banner_sent: bool = field(default=False, init=False)
+    _memory_bootstrap_sent: bool = field(default=False, init=False)
 
     def __post_init__(self):
         agent_dir = self.strategy.agent_dir
@@ -118,7 +135,14 @@ class TickEngine:
                 agent_dir=agent_dir,
             )
 
-        risk_limits = RiskLimits.from_dict(self.config.get("risk_limits", {}))
+        risk_dict = dict(self.config.get("risk_limits", {}) or {})
+        # Sizing-aware default: when margin/leverage are configured and no
+        # explicit position cap is set, cap at one full-size trade notional.
+        margin = float(self.config.get("margin_quote", 0) or 0)
+        if margin > 0 and "max_position_size_quote" not in risk_dict:
+            leverage = max(int(self.config.get("leverage", 1) or 1), 1)
+            risk_dict["max_position_size_quote"] = margin * leverage
+        risk_limits = RiskLimits.from_dict(risk_dict)
         self.risk = RiskEngine(risk_limits)
         self.provider_registry = ProviderRegistry()
 
@@ -138,6 +162,11 @@ class TickEngine:
 
     async def stop(self) -> None:
         """Stop gracefully."""
+        if self.journal and not self.is_experiment:
+            await self._notify(
+                f"Agent {self.agent_id} stopped. Export key learnings from the journal "
+                "into learnings.md and update /mnt/memory playbooks/mistakes."
+            )
         self._running = False
         if self._task and not self._task.done():
             self._task.cancel()
@@ -191,6 +220,8 @@ class TickEngine:
     async def _loop(self) -> None:
         freq = self.config.get("frequency_sec", 60)
         mode = self.config.get("execution_mode", "loop")
+        if not self._startup_banner_sent:
+            await self._emit_startup_banner()
         while self._running:
             if not self._paused:
                 try:
@@ -219,7 +250,10 @@ class TickEngine:
                 max_ticks = self.config.get("max_ticks", 0)
                 if max_ticks > 0 and self.journal.tick_count >= max_ticks:
                     log.info("TickEngine %s: reached max_ticks=%d, self-stopping", self.agent_id, max_ticks)
-                    await self._notify(f"Agent {self.agent_id}: completed {max_ticks} ticks (max_ticks limit).")
+                    await self._notify(
+                        f"Agent {self.agent_id}: completed {max_ticks} ticks. "
+                        "Export key learnings into learnings.md and /mnt/memory."
+                    )
                     self._running = False
                     self.journal.close()
                     _engines.pop(self.agent_id, None)
@@ -279,6 +313,22 @@ class TickEngine:
         core_data_summaries.update(
             await self._collect_core_routine_data(position_open=bool(positions_data))
         )
+
+        # 2c. Deterministic armed-entry: fire on a confirmed Target Trend flip
+        # without waiting for the LLM (no-op unless state/armed_entry.json exists).
+        armed_summary = await self._run_armed_entry(client, position_open=bool(positions_data))
+        if armed_summary:
+            core_data_summaries["armed_entry"] = armed_summary
+        else:
+            from .prompt_helpers import leadup_is_actionable
+            from .armed_entry import load_armed_entry
+
+            tt_summary = core_data_summaries.get("target_trend", "")
+            if leadup_is_actionable(tt_summary) and load_armed_entry(self.strategy.agent_dir) is None:
+                core_data_summaries["armed_entry"] = (
+                    "No armed intent on file — LEAD-UP active; use manage_armed_entry if confirm agrees."
+                )
+
         self._emit(
             "core_data",
             sections={
@@ -289,8 +339,40 @@ class TickEngine:
 
         # 3. Read journal context (sessions only)
         learnings = self.journal.read_learnings() if self.journal else ""
-        recent_decisions = self.journal.get_recent_decisions(count=3) if self.journal else ""
+        recent_decisions = self.journal.get_recent_decisions(count=5) if self.journal else ""
         summary = self.journal.read_summary() if self.journal else ""
+
+        position_open = bool(positions_data)
+        from .prompt_helpers import detect_tt_regime, parse_atr_pct_from_snapshot, compute_min_sl_fraction
+
+        regime_info = detect_tt_regime(
+            core_data_summaries.get("target_trend", ""),
+            core_data_summaries.get("market_snapshot", ""),
+        )
+        regime = regime_info.get("regime", "NEUTRAL")
+        regime_unchanged = regime == self._last_regime and regime == "CONFLICT"
+        if regime == "CONFLICT":
+            self._conflict_streak = (
+                self._conflict_streak + 1 if regime == self._last_regime else 1
+            )
+        else:
+            self._conflict_streak = 0
+        self._last_regime = regime
+
+        leverage = max(int(self.config.get("leverage", 1) or 1), 1)
+        atr_pct = parse_atr_pct_from_snapshot(
+            core_data_summaries.get("market_snapshot", ""), "15m"
+        )
+        self._min_sl_fraction, _, _ = compute_min_sl_fraction(leverage, atr_pct)
+
+        extra_sections = build_tick_enrichments(
+            self.config,
+            core_data_summaries,
+            position_open=position_open,
+            regime_info=regime_info,
+            regime_unchanged=regime_unchanged,
+            conflict_streak=self._conflict_streak,
+        )
 
         # 4. Get risk state (experiments pass None — returns clean state)
         risk_state = self.risk.get_state(self.journal or _NullTracker())
@@ -331,6 +413,7 @@ class TickEngine:
                 agent_id=self.agent_id,
                 summary=summary,
                 recent_decisions=recent_decisions,
+                extra_sections=extra_sections,
             )
         else:
             prompt = build_tick_prompt(
@@ -345,6 +428,8 @@ class TickEngine:
                 agent_id=self.agent_id,
                 cached_routines_section=self._cached_routines_section or None,
             )
+            if extra_sections:
+                prompt += "\n\n" + "\n\n".join(extra_sections)
 
         # Inject pending user directives
         if self._pending_directives:
@@ -362,6 +447,7 @@ class TickEngine:
         response_chunks: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         tool_call_map: dict[str, dict[str, Any]] = {}
+        tick_timed_out = False
 
         await acp_client.start()
         try:
@@ -423,14 +509,26 @@ class TickEngine:
                                 output=str(event.output)[:500] if event.output else None,
                             )
         except asyncio.TimeoutError:
+            tick_timed_out = True
             log.warning("TickEngine %s: ACP prompt timed out", self.agent_id)
             self._emit("tick_error", error="LLM prompt timed out after 300s")
             response_chunks.append("(timed out)")
         finally:
             await acp_client.stop()
 
+        await self._handle_timeout_streak(tick_timed_out)
+
         response_text = "".join(response_chunks)
         tick_duration = time.time() - self._last_tick_at
+        self._last_tick_duration_sec = tick_duration
+        freq = self.config.get("frequency_sec", 60)
+        if tick_duration > freq * 0.9:
+            slow_msg = (
+                f"Tick {next_tick} took {tick_duration:.0f}s (frequency {freq}s) — risk of overlap."
+            )
+            log.warning("TickEngine %s: %s", self.agent_id, slow_msg)
+            self._emit("tick_slow", tick=next_tick, duration_sec=tick_duration, frequency_sec=freq)
+            await self._notify(f"Agent {self.agent_id}: {slow_msg}")
         self._emit(
             "tick_done",
             tick=next_tick,
@@ -473,6 +571,21 @@ class TickEngine:
             skill_volume = self._last_skill_data.get("total_volume", 0.0)
             skill_executors = len(self._last_skill_data.get("executors", []))
             skill_exposure = self._last_skill_data.get("total_exposure", 0.0)
+
+            open_count = self._last_skill_data.get("open_count", skill_executors)
+            if (
+                self._prev_open_count > 0
+                and open_count < self._prev_open_count
+                and self.journal
+            ):
+                self.journal.append_trade_closed(
+                    tick_num,
+                    prev_open=self._prev_open_count,
+                    new_open=open_count,
+                    pnl=self._last_skill_data.get("total_pnl", 0.0),
+                )
+            self._prev_open_count = open_count
+
             self.journal.record_snapshot(
                 total_pnl=skill_pnl,
                 total_volume=skill_volume,
@@ -516,16 +629,72 @@ class TickEngine:
     # Client factory
     # ------------------------------------------------------------------
 
+    async def _run_armed_entry(self, client, position_open: bool) -> str | None:
+        """Evaluate and fire a deterministic armed entry on a confirmed TT flip.
+
+        Returns a prompt summary (added as [CORE DATA - armed_entry]) or None
+        when nothing is armed. Honours execution_mode (simulate in dry_run) and
+        re-applies risk limits before any live create.
+        """
+        from .armed_entry import load_armed_entry, run_armed_entry_cycle
+
+        agent_dir = self.strategy.agent_dir
+        if load_armed_entry(agent_dir) is None:
+            return None
+
+        mode = self.config.get("execution_mode", "loop")
+        margin = float(self.config.get("margin_quote", 0) or 0)
+        leverage = max(int(self.config.get("leverage", 1) or 1), 1)
+        notional = (
+            margin * leverage if margin > 0
+            else float(self.config.get("total_amount_quote", 0) or 0)
+        )
+        current_tick = self.journal.tick_count if self.journal else 0
+        risk_state = self.risk.get_state(self.journal or _NullTracker())
+        try:
+            summary = await run_armed_entry_cycle(
+                agent_dir=agent_dir,
+                client=client,
+                execution_mode=mode,
+                position_open=position_open,
+                current_tick=current_tick,
+                connector_name=self.config.get("connector_name") or "hyperliquid_perpetual",
+                trading_pair=self.config.get("trading_pair") or "BTC-USD",
+                leverage=leverage,
+                notional_quote=notional,
+                account_name=self.config.get("account_name") or "master_account",
+                controller_id=self.agent_id,
+                executor_count=risk_state.executor_count,
+                max_open_executors=self.risk.limits.max_open_executors,
+            )
+        except Exception:
+            log.exception("Armed-entry cycle failed for %s", self.agent_id)
+            return "(armed_entry cycle failed)"
+
+        if summary and self.journal and ("FIRED" in summary or "cleared" in summary):
+            try:
+                self.journal.append_action(current_tick, summary)
+            except Exception:
+                log.debug("Failed to journal armed-entry action", exc_info=True)
+        return summary
+
     async def _collect_core_routine_data(self, position_open: bool) -> dict[str, str]:
         """Run config['core_routines'] and return their prompt summaries."""
         entries = self.config.get("core_routines") or []
         if not entries:
             return {}
+        # Propagate sizing so e.g. slippage estimates track the configured trade size
+        shared: dict[str, Any] = {}
+        margin = float(self.config.get("margin_quote", 0) or 0)
+        if margin > 0:
+            leverage = max(int(self.config.get("leverage", 1) or 1), 1)
+            shared = {"notional_quote": margin * leverage, "leverage": leverage}
         return await run_core_routines(
             entries,
             self.strategy.agent_dir,
             self.chat_id,
             position_open=position_open,
+            shared_config=shared or None,
         )
 
     async def _create_client(self) -> "ACPClient | PydanticAIClient | ManagedAgentClient":
@@ -551,11 +720,20 @@ class TickEngine:
                 self.user_id, self.chat_id,
                 execution_mode=mode,
             )
-        permission_cb = auto_approve_with_risk_check(self.risk, risk_state, execution_mode=mode)
+        permission_cb = auto_approve_with_risk_check(
+            self.risk, risk_state, execution_mode=mode, min_sl_fraction=self._min_sl_fraction,
+        )
 
         agent_key = self.config.get("agent_key") or self.strategy.agent_key
 
         if is_managed_agent_key(agent_key):
+            from .prompt_helpers import read_learnings_bootstrap
+
+            memory_bootstrap = ""
+            if not self._memory_bootstrap_sent and self.journal and self.journal.tick_count == 0:
+                memory_bootstrap = read_learnings_bootstrap(self.strategy.agent_dir)
+                if memory_bootstrap:
+                    self._memory_bootstrap_sent = True
             # Claude Managed Agents: persistent hosted session + memory store.
             # Trading tools execute locally via the MCP bridge, gated by the
             # same permission callback. Experiments get ephemeral sessions so
@@ -568,13 +746,14 @@ class TickEngine:
             return ManagedAgentClient(
                 model=model,
                 system_prompt=system_prompt,
-                agent_name=self.strategy.name,
+                agent_name=self.config.get("managed_agent_name") or self.strategy.name,
                 slug=self.strategy.slug,
                 agent_dir=self.strategy.agent_dir,
                 mcp_servers=mcp_servers,
                 permission_callback=permission_cb,
                 persist_session=not self.is_experiment,
                 working_dir=get_project_dir(),
+                memory_bootstrap=memory_bootstrap,
             )
 
         if is_pydantic_ai_model(agent_key):
@@ -644,6 +823,88 @@ class TickEngine:
             log.exception("Failed to get API client for agent %s", self.agent_id)
             return None
 
+    async def _handle_timeout_streak(self, timed_out: bool) -> None:
+        """Track consecutive tick timeouts; rotate the managed session and alert
+        after ROTATE_AFTER_CONSECUTIVE_TIMEOUTS.
+
+        A wedged hosted session (stops echoing user messages) otherwise
+        dead-loops silently -- session 2 burned 155 ticks / 15 hours this way.
+        """
+        if not timed_out:
+            self._consecutive_timeouts = 0
+            return
+
+        self._consecutive_timeouts += 1
+        n = self._consecutive_timeouts
+        if n < ROTATE_AFTER_CONSECUTIVE_TIMEOUTS:
+            return
+
+        rotated = ""
+        agent_key = self.config.get("agent_key") or self.strategy.agent_key
+        if is_managed_agent_key(agent_key):
+            try:
+                rotated = await ManagedAgentClient.rotate_persisted_session(
+                    self.strategy.agent_dir
+                )
+            except Exception:
+                log.exception("Session rotation failed for %s", self.agent_id)
+
+        log.warning(
+            "TickEngine %s: %d consecutive timeouts%s",
+            self.agent_id, n,
+            f"; rotated managed session {rotated}" if rotated else "",
+        )
+        self._emit("session_rotated", after_timeouts=n, old_session=rotated)
+        await self._notify(
+            f"⚠️ Agent {self.agent_id}: {n} consecutive LLM tick timeouts"
+            + (
+                f" — rotated managed session {rotated}; a fresh session starts next tick."
+                if rotated
+                else " — check the LLM provider."
+            )
+        )
+        self._consecutive_timeouts = 0
+
+    async def _emit_startup_banner(self) -> None:
+        """Loud execution-mode banner + orphan executor alert on session start."""
+        self._startup_banner_sent = True
+        mode = self.config.get("execution_mode", "loop")
+        freq = self.config.get("frequency_sec", 60)
+        margin = float(self.config.get("margin_quote", 0) or 0)
+        if mode == "dry_run":
+            mode_label = "DRY RUN — no live orders"
+        elif mode == "run_once":
+            mode_label = "RUN ONCE — single live tick"
+        else:
+            mode_label = "LIVE TRADING — real orders on Hyperliquid"
+        banner = (
+            f"{mode_label}\n"
+            f"Agent: {self.agent_id} | freq: {freq}s | margin: ${margin:,.2f}"
+        )
+        self._emit("session_start", execution_mode=mode, agent_id=self.agent_id, frequency_sec=freq)
+        log.info("TickEngine %s startup: %s", self.agent_id, mode_label)
+        await self._notify(banner)
+
+        if self.is_experiment:
+            return
+        client = await self._get_client()
+        if not client:
+            return
+        try:
+            from .performance import fetch_agent_performance
+
+            perf = await fetch_agent_performance(client, self.agent_id)
+            if perf.orphan_count:
+                ids = ", ".join(perf.orphan_ids[:5])
+                orphan_msg = (
+                    f"Startup: {perf.orphan_count} stale executor(s) for {self.agent_id} "
+                    f"(entry_price=0): {ids}. Clean up via manage_executors(stop) or UI."
+                )
+                log.warning(orphan_msg)
+                await self._notify(orphan_msg)
+        except Exception:
+            log.debug("Startup orphan check failed", exc_info=True)
+
     async def _notify(self, message: str) -> None:
         """Send a notification to the user via Telegram."""
         if hasattr(self, "_bot") and self._bot:
@@ -683,6 +944,7 @@ class TickEngine:
             "execution_mode": self.config.get("execution_mode", "loop"),
             "max_ticks": self.config.get("max_ticks", 0),
             "last_tick_at": self._last_tick_at,
+            "last_tick_duration_sec": self._last_tick_duration_sec,
             "last_error": self._last_error,
             "session_dir": str(self.session_dir) if self.session_dir else "",
             "is_experiment": self.is_experiment,

@@ -716,6 +716,109 @@ async def trading_agent_journal_write(
     })
 
 
+def _local_manage_armed_entry(params: dict) -> dict:
+    from condor.trading_agent.armed_entry import (
+        DEFAULT_TTL_TICKS,
+        ArmedEntry,
+        clear_armed_entry,
+        load_armed_entry,
+        save_armed_entry,
+    )
+    from condor.trading_agent.engine import get_engine
+
+    agent_id = params.get("agent_id", "")
+    if not agent_id:
+        return {"error": "agent_id is required"}
+
+    engine = get_engine(agent_id)
+    if engine:
+        agent_dir = engine.strategy.agent_dir
+        current_tick = engine.journal.tick_count if engine.journal else 0
+    else:
+        from condor.trading_agent.journal import resolve_agent_dirs
+        _, agent_dir = resolve_agent_dirs(agent_id)
+        current_tick = 0
+    if not agent_dir:
+        return {"error": "no agent directory available for this agent"}
+
+    action = params.get("action", "status")
+
+    if action == "status":
+        e = load_armed_entry(agent_dir)
+        return {"armed": e.model_dump() if e else None}
+
+    if action == "disarm":
+        return {"disarmed": clear_armed_entry(agent_dir)}
+
+    if action == "arm":
+        direction = params.get("direction")
+        if direction not in ("long", "short"):
+            return {"error": "direction must be 'long' or 'short'"}
+        sl = params.get("sl_fraction")
+        if sl is None:
+            return {"error": "sl_fraction is required"}
+        try:
+            entry = ArmedEntry(
+                direction=direction,
+                timeframe=params.get("timeframe", "15m"),
+                sl_fraction=float(sl),
+                ttl_ticks=int(params.get("ttl_ticks", DEFAULT_TTL_TICKS)),
+                created_tick=current_tick,
+                note=params.get("note", ""),
+            )
+        except Exception as e:
+            return {"error": f"invalid armed entry: {e}"}
+        save_armed_entry(agent_dir, entry)
+        return {"armed": entry.model_dump()}
+
+    return {"error": f"unknown action '{action}' (use arm | disarm | status)"}
+
+
+@mcp.tool()
+async def manage_armed_entry(
+    agent_id: str,
+    action: str = "status",
+    direction: str | None = None,
+    sl_fraction: float | None = None,
+    timeframe: str = "15m",
+    ttl_ticks: int = 5,
+    note: str = "",
+) -> dict:
+    """Arm a DETERMINISTIC entry that fires on the next confirmed Target Trend flip.
+
+    Use this when the 15m lead-up shows a flip forming AND market/book confirm,
+    so the entry executes the instant the confirmed flip prints — without waiting
+    for the next tick to call manage_executors. If price reverses and no flip
+    fires, the intent auto-cancels and nothing is entered.
+
+    The engine fires it each tick: it creates the position_executor on a matching
+    confirmed flip (TP +10% on margin, your sl_fraction as the stop, sized from
+    config). It auto-cancels on an opposite flip, when a position opens, or after
+    ttl_ticks. Firing honours execution_mode (simulated under dry_run).
+
+    Args:
+        agent_id: The trading agent instance ID (from [TICK INFO]).
+        action: "arm" (set intent), "disarm" (clear it), or "status" (read it).
+        direction: "long" or "short" — required for arm.
+        sl_fraction: Stop-loss as a price fraction within [0.10/leverage, 0.20/leverage] — required for arm.
+        timeframe: TT timeframe to watch (default "15m").
+        ttl_ticks: Auto-expire after N ticks (default 5).
+        note: Optional one-line rationale.
+
+    Returns:
+        {"armed": {...}} | {"disarmed": true} | {"armed": null}
+    """
+    return _local_manage_armed_entry({
+        "agent_id": agent_id,
+        "action": action,
+        "direction": direction,
+        "sl_fraction": sl_fraction,
+        "timeframe": timeframe,
+        "ttl_ticks": ttl_ticks,
+        "note": note,
+    })
+
+
 @mcp.tool()
 async def manage_notes(
     action: str,

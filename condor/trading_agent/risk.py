@@ -113,6 +113,7 @@ def auto_approve_with_risk_check(
     risk_engine: RiskEngine,
     risk_state: RiskState,
     execution_mode: str = "loop",
+    min_sl_fraction: float = 0.0,
 ):
     """Build a permission callback that auto-approves safe tools and risk-checks dangerous ones."""
     from handlers.agents._shared import is_dangerous_tool_call
@@ -139,12 +140,34 @@ def auto_approve_with_risk_check(
                 input_data = tool_call.get("input", {})
                 action = input_data.get("action", "")
 
-                # Validate controller_id on create
+                if action == "stop" and execution_mode == "loop":
+                    log.warning(
+                        "Discretionary stop requested — journal with outcome=DISCRETIONARY "
+                        "and barrier_dist_at_exit from position_health; 15m TT flip required."
+                    )
+
+                # Validate controller_id on create. The prompt instructs agents
+                # to pass it as a TOP-LEVEL manage_executors arg; accept it
+                # inside executor_config too.
                 if action == "create":
                     executor_config = input_data.get("executor_config", {})
-                    if not executor_config.get("controller_id"):
+                    if not (
+                        input_data.get("controller_id")
+                        or executor_config.get("controller_id")
+                    ):
                         log.warning("Blocked executor create: missing controller_id")
                         return {"outcome": {"outcome": "cancelled"}}
+
+                    if min_sl_fraction > 0:
+                        tbc = executor_config.get("triple_barrier_config") or {}
+                        sl = float(tbc.get("stop_loss") or 0)
+                        if 0 < sl < min_sl_fraction:
+                            log.warning(
+                                "Blocked executor create: stop_loss %.6f < min %.6f (ATR noise floor)",
+                                sl,
+                                min_sl_fraction,
+                            )
+                            return {"outcome": {"outcome": "cancelled"}}
 
                 allowed, reason = risk_engine.check_executor_action(tool_call, risk_state)
                 if not allowed:

@@ -93,6 +93,7 @@ class ManagedAgentClient:
         permission_callback: PermissionCallback | None = None,
         persist_session: bool = True,
         memory_instructions: str = "",
+        memory_bootstrap: str = "",
         working_dir: str | None = None,
         sdk_client: Any = None,
         bridge: Any = None,
@@ -109,6 +110,8 @@ class ManagedAgentClient:
             "it after closed positions and at session end. Keep entries concise "
             "and factual."
         )
+        self.memory_bootstrap = memory_bootstrap.strip()
+        self._bootstrap_pending = False
         self._sdk = sdk_client
         self._bridge = bridge or McpToolBridge(mcp_servers, working_dir=working_dir)
         self._agent_id: str = ""
@@ -220,6 +223,8 @@ class ManagedAgentClient:
                 ],
             )
             self._session_id = session.id
+            if self.memory_bootstrap:
+                self._bootstrap_pending = True
 
         state["session_id"] = self._session_id if self.persist_session else ""
         self._save_state(state)
@@ -227,6 +232,46 @@ class ManagedAgentClient:
             "ManagedAgentClient ready: model=%s agent=%s session=%s tools=%d",
             self.model, self._agent_id, self._session_id, len(tool_defs),
         )
+
+    @staticmethod
+    async def rotate_persisted_session(
+        agent_dir: Path | str, sdk_client: Any = None
+    ) -> str:
+        """Drop the persisted session so the next start() provisions a fresh one.
+
+        Recovery path for wedged hosted sessions (e.g. a session that stops
+        echoing user messages). The agent and memory store are kept -- only
+        the conversation is abandoned. Best-effort deletes the wedged session
+        server-side. Returns the dropped session id ("" if none).
+        """
+        path = Path(agent_dir) / "state" / "managed_agent.json"
+        if not path.exists():
+            return ""
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        session_id = state.pop("session_id", "") or ""
+        if not session_id:
+            return ""
+        path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+        if sdk_client is None:
+            try:
+                import anthropic
+
+                sdk_client = anthropic.AsyncAnthropic()
+            except Exception:
+                return session_id
+        try:
+            await sdk_client.beta.sessions.delete(session_id)
+            log.info("Deleted rotated managed session %s", session_id)
+        except Exception:
+            log.warning(
+                "Could not delete rotated session %s (left idle server-side)",
+                session_id,
+            )
+        return session_id
 
     async def stop(self) -> None:
         """Close local resources.
@@ -337,6 +382,14 @@ class ManagedAgentClient:
     async def prompt_stream(self, text: str) -> AsyncIterator[ACPEvent]:
         """Send one tick message and yield ACPEvents until the turn ends."""
         assert self._started and self._session_id, "Client not started"
+
+        if self._bootstrap_pending and self.memory_bootstrap:
+            text = (
+                "[LOCAL LEARNINGS BOOTSTRAP — from Condor learnings.md; "
+                "also curate /mnt/memory]\n"
+                f"{self.memory_bootstrap}\n\n{text}"
+            )
+            self._bootstrap_pending = False
 
         events_api = self._sdk.beta.sessions.events
 

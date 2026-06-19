@@ -65,6 +65,11 @@ class Settings(BaseModel):
     server_name: str = Field(default="default")
     default_account: str = Field(default="master_account")
 
+    # Execution mode: "loop"/"run_once" trade live; "dry_run" refuses mutating
+    # exchange calls at the transport (real read-only sandbox). Set via the
+    # --execution-mode CLI flag when the agent engine spawns this server.
+    execution_mode: str = Field(default="loop")
+
     # Connection settings
     connection_timeout: float = Field(default=30.0)
     max_retries: int = Field(default=3)

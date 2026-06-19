@@ -14,6 +14,28 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+# Agents we've already emitted a one-shot orphan warning for this process.
+_orphan_warned_agents: set[str] = set()
+
+# Close types that are infrastructure force-closes, NOT trade-decision outcomes.
+# A Hummingbot SYSTEM_CLEANUP reaper sweeps executors with no live owning
+# controller; it terminates at market (often reporting $0 PnL/volume) regardless
+# of TP/SL. Counting that as a closed trade silently drags down the win rate and
+# corrupts trade-outcome stats, so we grade win rate over real exits only and
+# surface the cleanup count as an infra alert instead (see opus_brain_review.md).
+INFRA_CLOSE_TYPES = {"SYSTEM_CLEANUP"}
+
+
+def _normalize_close_type(value: Any) -> str:
+    """Uppercase, strip the ``CloseType.`` prefix; tolerate ints/None."""
+    if value is None:
+        return ""
+    return str(value).replace("CloseType.", "").strip().upper()
+
+
+def _is_infra_close(close_type: Any) -> bool:
+    return _normalize_close_type(close_type) in INFRA_CLOSE_TYPES
+
 
 @dataclass
 class AgentPerformance:
@@ -27,6 +49,11 @@ class AgentPerformance:
     win_rate: float = 0.0
     open_count: int = 0
     closed_count: int = 0
+    # Infra force-closes (e.g. SYSTEM_CLEANUP); excluded from win-rate grading.
+    # A non-zero value is an operational alert, not a trading result.
+    system_cleanup_count: int = 0
+    orphan_count: int = 0
+    orphan_ids: list[str] = field(default_factory=list)
     executors: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -68,10 +95,12 @@ def _executor_row(ex: dict) -> dict[str, Any]:
     )
 
     ex_id = ex.get("id") or ex.get("executor_id") or "unknown"
-    if entry_price == 0.0:
-        log.warning("Executor %s: entry_price fell back to 0.0 — PnL may be misleading", ex_id)
-    if current_price == 0.0:
-        log.warning("Executor %s: current_price fell back to 0.0 — PnL may be misleading", ex_id)
+    status = str(ex.get("status") or "").upper()
+    controller_id = str(cfg.get("controller_id") or ex.get("controller_id") or "")
+    is_orphan = (
+        status == "RUNNING"
+        and (entry_price == 0.0 or not controller_id)
+    )
 
     return {
         "id": str(ex.get("id") or ex.get("executor_id") or ""),
@@ -79,8 +108,10 @@ def _executor_row(ex: dict) -> dict[str, Any]:
         "connector": cfg.get("connector_name") or ex.get("connector_name") or cfg.get("connector") or ex.get("connector") or "",
         "pair": cfg.get("trading_pair") or ex.get("trading_pair") or "",
         "side": str(cfg.get("side") or ex.get("side") or ""),
-        "status": str(ex.get("status") or "").upper(),
+        "status": status,
+        "is_orphan": is_orphan,
         "close_type": str(ex.get("close_type") or ""),
+        "is_infra_close": _is_infra_close(ex.get("close_type")),
         "pnl": get_executor_pnl(ex),
         "volume": get_executor_volume(ex),
         "fees": get_executor_fees(ex),
@@ -89,7 +120,7 @@ def _executor_row(ex: dict) -> dict[str, Any]:
         "amount": float(cfg.get("total_amount_quote") or cfg.get("amount") or 0),
         "timestamp": float(cfg.get("timestamp") or ex.get("timestamp") or 0),
         "close_timestamp": float(ex.get("close_timestamp") or 0),
-        "controller_id": str(cfg.get("controller_id") or ex.get("controller_id") or ""),
+        "controller_id": controller_id,
         "custom_info": custom_info,
         "config": ex.get("config") if isinstance(ex.get("config"), dict) else {},
     }
@@ -101,6 +132,19 @@ async def fetch_agent_performance(client: Any, agent_id: str) -> AgentPerformanc
     return batch.get(agent_id, AgentPerformance(agent_id=agent_id))
 
 
+def _log_orphan_warning_once(agent_id: str, orphan_rows: list[dict[str, Any]]) -> None:
+    if not orphan_rows or agent_id in _orphan_warned_agents:
+        return
+    _orphan_warned_agents.add(agent_id)
+    ids = [r.get("id") or "?" for r in orphan_rows]
+    log.warning(
+        "Agent %s: %d stale executor(s) excluded (entry_price=0 or missing controller_id): %s",
+        agent_id,
+        len(orphan_rows),
+        ", ".join(ids[:10]) + ("..." if len(ids) > 10 else ""),
+    )
+
+
 def _build_perf_from_rows(
     agent_id: str,
     rows: list[dict[str, Any]],
@@ -110,18 +154,27 @@ def _build_perf_from_rows(
     # performance_report endpoint returns net_pnl_quote which already includes
     # open-position PnL; using it as "realized" and then adding unrealized on
     # top double-counts open positions.
-    running = [r for r in rows if r["status"] == "RUNNING"]
-    closed = [r for r in rows if r["status"] != "RUNNING"]
+    orphans = [r for r in rows if r.get("is_orphan")]
+    _log_orphan_warning_once(agent_id, orphans)
+    healthy = [r for r in rows if not r.get("is_orphan")]
+    running = [r for r in healthy if r["status"] == "RUNNING"]
+    closed = [r for r in healthy if r["status"] != "RUNNING"]
 
     unrealized = sum(r["pnl"] for r in running)
     realized_pnl = sum(r["pnl"] for r in closed)
-    volume = sum(r["volume"] for r in rows)
-    fees = sum(r["fees"] for r in rows)
+    volume = sum(r["volume"] for r in healthy)
+    fees = sum(r["fees"] for r in healthy)
+
+    # Grade win rate over genuine exits only. Infra force-closes (SYSTEM_CLEANUP)
+    # are not trade-decision outcomes, so a $0 reaper close must not count as a
+    # loss; we surface the count separately as an operational signal.
+    infra_closes = [r for r in closed if r.get("is_infra_close")]
+    graded = [r for r in closed if not r.get("is_infra_close")]
 
     win_rate = 0.0
-    if closed:
-        wins = sum(1 for r in closed if r["pnl"] > 0)
-        win_rate = wins / len(closed)
+    if graded:
+        wins = sum(1 for r in graded if r["pnl"] > 0)
+        win_rate = wins / len(graded)
 
     return AgentPerformance(
         agent_id=agent_id,
@@ -130,11 +183,14 @@ def _build_perf_from_rows(
         total_pnl=realized_pnl + unrealized,
         volume=volume,
         fees=fees,
-        trade_count=len(rows),
+        trade_count=len(healthy),
         win_rate=win_rate,
         open_count=len(running),
         closed_count=len(closed),
-        executors=rows,
+        system_cleanup_count=len(infra_closes),
+        orphan_count=len(orphans),
+        orphan_ids=[r.get("id", "") for r in orphans if r.get("id")],
+        executors=healthy,
     )
 
 
