@@ -414,7 +414,10 @@ def test_prompt_stream_dispatches_custom_tool_and_returns_result(tmp_path):
 
 def test_prompt_stream_permission_denial_blocks_tool(tmp_path):
     async def deny_all(tool_call, options):
-        return {"outcome": {"outcome": "cancelled"}}
+        return {
+            "outcome": {"outcome": "cancelled"},
+            "block_reason": "execution_mode=dry_run blocks manage_executors(create)",
+        }
 
     events = [
         _ev(type="agent.custom_tool_use", id="ctu_1", name="manage_executors",
@@ -439,6 +442,7 @@ def test_prompt_stream_permission_denial_blocks_tool(tmp_path):
         if e.get("type") == "user.custom_tool_result"
     ]
     assert result_events[0]["is_error"] is True
+    assert "dry_run" in result_events[0]["content"][0]["text"]
 
 
 def test_prompt_stream_session_error_yields_error_done(tmp_path):

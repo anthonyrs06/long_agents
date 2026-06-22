@@ -13,6 +13,23 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+BLOCK_RESULT_PREFIX = "BLOCKED by the Condor risk engine"
+
+
+def deny_tool(reason: str) -> dict[str, Any]:
+    """Permission-callback denial with a reason surfaced to the agent."""
+    log.warning("Risk gate denied tool call: %s", reason)
+    return {"outcome": {"outcome": "cancelled"}, "block_reason": reason}
+
+
+def format_block_result(block_reason: str | None) -> str:
+    """Human-readable tool result when the risk gate cancels a mutating call."""
+    detail = block_reason or "risk limits or dry-run mode"
+    return (
+        f"{BLOCK_RESULT_PREFIX} ({detail}). "
+        "Do not retry this action this tick; journal why instead."
+    )
+
 
 @dataclass
 class RiskLimits:
@@ -130,10 +147,10 @@ def auto_approve_with_risk_check(
                     action = input_data.get("action", "")
                     if action in ("create", "stop"):
                         log.info("Dry-run mode: blocked manage_executors(%s)", action)
-                        return {"outcome": {"outcome": "cancelled"}}
+                        return deny_tool(f"execution_mode=dry_run blocks manage_executors({action})")
                 elif tool_name in ("place_order", "manage_gateway_swaps", "manage_gateway_clmm"):
                     log.info("Dry-run mode: blocked %s", tool_name)
-                    return {"outcome": {"outcome": "cancelled"}}
+                    return deny_tool(f"execution_mode=dry_run blocks {tool_name}")
 
             # For executor actions, run risk check
             if tool_name == "manage_executors":
@@ -155,29 +172,23 @@ def auto_approve_with_risk_check(
                         input_data.get("controller_id")
                         or executor_config.get("controller_id")
                     ):
-                        log.warning("Blocked executor create: missing controller_id")
-                        return {"outcome": {"outcome": "cancelled"}}
+                        return deny_tool("missing controller_id on manage_executors create")
 
                     if min_sl_fraction > 0:
                         tbc = executor_config.get("triple_barrier_config") or {}
                         sl = float(tbc.get("stop_loss") or 0)
                         if 0 < sl < min_sl_fraction:
-                            log.warning(
-                                "Blocked executor create: stop_loss %.6f < min %.6f (ATR noise floor)",
-                                sl,
-                                min_sl_fraction,
+                            return deny_tool(
+                                f"stop_loss {sl:.6f} < min {min_sl_fraction:.6f} (ATR noise floor)"
                             )
-                            return {"outcome": {"outcome": "cancelled"}}
 
                 allowed, reason = risk_engine.check_executor_action(tool_call, risk_state)
                 if not allowed:
-                    log.warning("Risk engine blocked tool call: %s", reason)
-                    return {"outcome": {"outcome": "cancelled"}}
+                    return deny_tool(reason)
 
             # Block direct order placement entirely
             if tool_name == "place_order":
-                log.warning("Blocked direct place_order (agents must use executors)")
-                return {"outcome": {"outcome": "cancelled"}}
+                return deny_tool("direct place_order blocked — use manage_executors")
 
         # Auto-approve everything else
         for opt in options:

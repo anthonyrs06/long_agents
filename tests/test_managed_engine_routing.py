@@ -74,6 +74,22 @@ def test_create_client_inline_model_key(monkeypatch):
     assert client.model == "claude-fable-5"
 
 
+def test_create_client_default_agent_name_is_strategy_name(monkeypatch):
+    _install_fake_handlers(monkeypatch)
+    engine = _make_engine({"agent_key": "claude-managed"})
+    client = asyncio.run(engine._create_client())
+    assert client.agent_name == "Managed Routing Test Agent Nonexistent"
+
+
+def test_create_client_managed_agent_name_override(monkeypatch):
+    _install_fake_handlers(monkeypatch)
+    engine = _make_engine(
+        {"agent_key": "claude-managed", "managed_agent_name": "Fable Brain"}
+    )
+    client = asyncio.run(engine._create_client())
+    assert client.agent_name == "Fable Brain"
+
+
 def test_managed_system_prompt_contents():
     strategy = _make_strategy()
     config = {"execution_mode": "dry_run"}

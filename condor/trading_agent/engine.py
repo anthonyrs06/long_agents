@@ -25,6 +25,12 @@ from condor.acp.client import (
     ToolCallEvent,
     ToolCallUpdate,
 )
+from condor.acp.cursor_agent_client import (
+    CursorAgentClient,
+    is_cursor_agent_key,
+    is_persistent_provider_key,
+    resolve_cursor_model,
+)
 from condor.acp.managed_agent_client import (
     ManagedAgentClient,
     is_managed_agent_key,
@@ -36,6 +42,7 @@ from . import live_feed
 from .core_routines import run_core_routines
 from .journal import JournalManager, next_experiment_number, next_session_number
 from .prompts import (
+    build_cursor_system_prompt,
     build_managed_system_prompt,
     build_managed_tick_prompt,
     build_tick_enrichments,
@@ -53,6 +60,21 @@ _engines: dict[str, "TickEngine"] = {}
 # After this many consecutive tick timeouts, rotate the managed session
 # (wedged hosted sessions otherwise dead-loop silently) and alert the user.
 ROTATE_AFTER_CONSECUTIVE_TIMEOUTS = 3
+
+# Anthropic / Cursor billing errors — pause the loop instead of dead-looping 300s timeouts.
+_BILLING_ERROR_MARKERS = (
+    "credit balance is too low",
+    "usage limit",
+    "rate limit",
+    "billing",
+    "insufficient_quota",
+    "payment required",
+)
+
+
+def is_billing_failure_response(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _BILLING_ERROR_MARKERS)
 
 
 class _NullTracker:
@@ -400,10 +422,9 @@ class TickEngine:
 
         next_tick = self.journal.tick_count + 1 if self.journal else 1
         agent_key = self.config.get("agent_key") or self.strategy.agent_key
-        if is_managed_agent_key(agent_key):
-            # Managed sessions are persistent: static content (rules, strategy,
-            # routines) lives in the hosted agent's system prompt, so the
-            # per-tick message only carries dynamic state.
+        if is_persistent_provider_key(agent_key):
+            # Managed / Cursor sessions are persistent: static content lives in
+            # the system prompt; per-tick message only carries dynamic state.
             prompt = build_managed_tick_prompt(
                 config=self.config,
                 core_data=core_data_summaries,
@@ -519,6 +540,10 @@ class TickEngine:
         await self._handle_timeout_streak(tick_timed_out)
 
         response_text = "".join(response_chunks)
+
+        if await self._maybe_pause_on_billing_failure(response_text):
+            return
+
         tick_duration = time.time() - self._last_tick_at
         self._last_tick_duration_sec = tick_duration
         freq = self.config.get("frequency_sec", 60)
@@ -697,7 +722,7 @@ class TickEngine:
             shared_config=shared or None,
         )
 
-    async def _create_client(self) -> "ACPClient | PydanticAIClient | ManagedAgentClient":
+    async def _create_client(self) -> "ACPClient | PydanticAIClient | ManagedAgentClient | CursorAgentClient":
         """Build an ACP, PydanticAI, or ManagedAgent client (does NOT start it)."""
         from handlers.agents._shared import (
             build_mcp_servers_for_agent,
@@ -744,6 +769,33 @@ class TickEngine:
                 routines_section=self._cached_routines_section or "",
             )
             return ManagedAgentClient(
+                model=model,
+                system_prompt=system_prompt,
+                agent_name=self.config.get("managed_agent_name") or self.strategy.name,
+                slug=self.strategy.slug,
+                agent_dir=self.strategy.agent_dir,
+                mcp_servers=mcp_servers,
+                permission_callback=permission_cb,
+                persist_session=not self.is_experiment,
+                working_dir=get_project_dir(),
+                memory_bootstrap=memory_bootstrap,
+            )
+
+        if is_cursor_agent_key(agent_key):
+            from .prompt_helpers import read_learnings_bootstrap
+
+            memory_bootstrap = ""
+            if not self._memory_bootstrap_sent and self.journal and self.journal.tick_count == 0:
+                memory_bootstrap = read_learnings_bootstrap(self.strategy.agent_dir)
+                if memory_bootstrap:
+                    self._memory_bootstrap_sent = True
+            model = resolve_cursor_model(agent_key, self.config.get("model") or "")
+            system_prompt = build_cursor_system_prompt(
+                self.strategy,
+                self.config,
+                routines_section=self._cached_routines_section or "",
+            )
+            return CursorAgentClient(
                 model=model,
                 system_prompt=system_prompt,
                 agent_name=self.config.get("managed_agent_name") or self.strategy.name,
@@ -848,6 +900,13 @@ class TickEngine:
                 )
             except Exception:
                 log.exception("Session rotation failed for %s", self.agent_id)
+        elif is_cursor_agent_key(agent_key):
+            try:
+                rotated = await CursorAgentClient.rotate_persisted_agent(
+                    self.strategy.agent_dir
+                )
+            except Exception:
+                log.exception("Cursor agent rotation failed for %s", self.agent_id)
 
         log.warning(
             "TickEngine %s: %d consecutive timeouts%s",
@@ -865,6 +924,34 @@ class TickEngine:
         )
         self._consecutive_timeouts = 0
 
+    async def _maybe_pause_on_billing_failure(self, response_text: str) -> bool:
+        """Stop the tick loop when the LLM provider reports billing exhaustion."""
+        if not is_billing_failure_response(response_text):
+            return False
+
+        msg = (
+            f"Agent {self.agent_id} paused: LLM provider billing or quota error. "
+            "Top up billing and restart the agent."
+        )
+        log.error("TickEngine %s: billing failure — pausing loop", self.agent_id)
+        self._emit("agent_paused", reason="billing", agent_id=self.agent_id)
+        if self.journal:
+            self.journal.append_error(response_text[:500])
+            tick_num = self.journal.tick_count
+            self.journal.write_summary(
+                tick=tick_num,
+                status="Stopped (billing)",
+                pnl=self._last_skill_data.get("total_pnl", 0.0),
+                open_count=len(self._last_skill_data.get("executors", [])),
+                last_action=response_text[:100],
+            )
+        await self._notify(msg)
+        self._running = False
+        if self.journal:
+            self.journal.close()
+        _engines.pop(self.agent_id, None)
+        return True
+
     async def _emit_startup_banner(self) -> None:
         """Loud execution-mode banner + orphan executor alert on session start."""
         self._startup_banner_sent = True
@@ -879,7 +966,7 @@ class TickEngine:
             mode_label = "LIVE TRADING — real orders on Hyperliquid"
         banner = (
             f"{mode_label}\n"
-            f"Agent: {self.agent_id} | freq: {freq}s | margin: ${margin:,.2f}"
+            f"Agent: {self.agent_id} | execution_mode={mode} | freq: {freq}s | margin: ${margin:,.2f}"
         )
         self._emit("session_start", execution_mode=mode, agent_id=self.agent_id, frequency_sec=freq)
         log.info("TickEngine %s startup: %s", self.agent_id, mode_label)

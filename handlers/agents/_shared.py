@@ -80,6 +80,7 @@ def discover_assistants() -> dict[str, dict[str, str]]:
 AGENT_OPTIONS: dict[str, dict[str, str]] = {
     "claude-code": {"label": "Claude Code"},
     "claude-managed": {"label": "Claude Managed Agent (memory)"},
+    "cursor-managed": {"label": "Cursor SDK Agent (Composer)"},
     "gemini": {"label": "Gemini CLI"},
     "copilot": {"label": "GitHub Copilot CLI"},
     "codex": {"label": "ChatGPT Codex"},

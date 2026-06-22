@@ -52,10 +52,13 @@ ENVIRONMENT_NAME = "condor-trading"
 # own tools, which keeps inputs deterministic and prompt-injection surface low.
 _DISABLED_BUILTIN_TOOLS = ("web_search", "web_fetch")
 
-_BLOCKED_RESULT_TEXT = (
-    "BLOCKED by the Condor risk engine (risk limits or dry-run mode). "
-    "Do not retry this action this tick; journal why instead."
-)
+def _blocked_result_text(permission_result: dict[str, Any] | None = None) -> str:
+    from condor.trading_agent.risk import format_block_result
+
+    reason = None
+    if permission_result:
+        reason = permission_result.get("block_reason")
+    return format_block_result(reason)
 
 # Cap on tool-call output stored in tick snapshots (full text goes to the model).
 _SNAPSHOT_OUTPUT_CHARS = 4000
@@ -559,7 +562,9 @@ class ManagedAgentClient:
                     kind="mcp",
                     input=tool_input,
                 )
-                await self._send_tool_result(tool_use_id, _BLOCKED_RESULT_TEXT, True)
+                await self._send_tool_result(
+                    tool_use_id, _blocked_result_text(result), True
+                )
                 return
 
         yield ToolCallEvent(
