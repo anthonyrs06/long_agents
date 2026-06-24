@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from condor.trading_agent.risk import format_drawdown_display
+
 log = logging.getLogger(__name__)
 
 _DATA_ROOT = Path(__file__).parent.parent.parent / "trading_agents"
@@ -209,8 +211,7 @@ def save_experiment_snapshot(
     experiments_dir.mkdir(parents=True, exist_ok=True)
 
     # Format risk state
-    max_dd = risk_state.get("max_drawdown_pct", -1)
-    dd_display = f"{risk_state.get('drawdown_pct', 0):.1f}% / {max_dd:.1f}% limit" if max_dd >= 0 else "disabled"
+    dd_display = format_drawdown_display(risk_state)
     risk_lines = [
         f"- Position Size: ${risk_state.get('total_exposure', 0):.2f} / ${risk_state.get('max_position_size', 500):.2f} limit",
         f"- Open Executors: {risk_state.get('executor_count', 0)} / {risk_state.get('max_open_executors', 5)} limit",
@@ -496,8 +497,7 @@ class JournalManager:
         self._snapshots_dir.mkdir(parents=True, exist_ok=True)
 
         # Format risk state
-        max_dd = risk_state.get('max_drawdown_pct', -1)
-        dd_display = f"{risk_state.get('drawdown_pct', 0):.1f}% / {max_dd:.1f}% limit" if max_dd >= 0 else "disabled"
+        dd_display = format_drawdown_display(risk_state)
         risk_lines = [
             f"- Position Size: ${risk_state.get('total_exposure', 0):.2f} / ${risk_state.get('max_position_size', 500):.2f} limit",
             f"- Open Executors: {risk_state.get('executor_count', 0)} / {risk_state.get('max_open_executors', 5)} limit",
@@ -898,16 +898,19 @@ class JournalManager:
     def get_open_executor_count(self) -> int:
         return sum(1 for ex in self._parse_executors() if ex.get("status") == "open")
 
-    def get_drawdown_pct(self) -> float:
+    def get_drawdown_pct(self, reference_quote: float = 0.0) -> float:
         snapshots = self._parse_snapshots()
         if not snapshots:
             return 0.0
         pnls = [s.get("pnl", 0) for s in snapshots]
         peak = max(pnls)
         current = pnls[-1]
+        giveback = peak - current
+        if reference_quote > 0:
+            return max(0.0, giveback / reference_quote * 100)
         if peak <= 0:
             return 0.0
-        return max(0, (peak - current) / peak * 100)
+        return max(0.0, giveback / peak * 100)
 
     def get_pnl_series(self, hours: int = 24) -> list[dict]:
         return [

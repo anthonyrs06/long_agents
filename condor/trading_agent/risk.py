@@ -36,6 +36,9 @@ class RiskLimits:
     max_position_size_quote: float = 500.0
     max_open_executors: int = 5
     max_drawdown_pct: float = -1.0
+    # When > 0, drawdown % = dollar giveback from session PnL peak / this value.
+    # Auto-set from margin_quote in TickEngine; 0 = legacy % of peak PnL.
+    drawdown_reference_quote: float = 0.0
 
     @classmethod
     def from_dict(cls, d: dict) -> RiskLimits:
@@ -61,7 +64,23 @@ class RiskState:
             "max_position_size": self._limits.max_position_size_quote if hasattr(self, "_limits") else 500,
             "max_open_executors": self._limits.max_open_executors if hasattr(self, "_limits") else 5,
             "max_drawdown_pct": self._limits.max_drawdown_pct if hasattr(self, "_limits") else -1,
+            "drawdown_reference_quote": (
+                self._limits.drawdown_reference_quote if hasattr(self, "_limits") else 0.0
+            ),
         }
+
+
+def format_drawdown_display(risk_state: dict[str, Any]) -> str:
+    """Human-readable drawdown line for prompts and journal snapshots."""
+    max_dd = risk_state.get("max_drawdown_pct", -1)
+    if max_dd < 0:
+        return "disabled"
+    dd_pct = float(risk_state.get("drawdown_pct", 0) or 0)
+    base = f"{dd_pct:.1f}% / {max_dd:.1f}% limit"
+    ref = float(risk_state.get("drawdown_reference_quote", 0) or 0)
+    if ref > 0:
+        return f"{base} (vs ${ref:.2f} margin)"
+    return base
 
 
 class RiskEngine:
@@ -78,7 +97,8 @@ class RiskEngine:
         try:
             state.total_exposure = tracker.get_total_exposure()
             state.executor_count = tracker.get_open_executor_count()
-            state.drawdown_pct = tracker.get_drawdown_pct()
+            ref = self.limits.drawdown_reference_quote or 0.0
+            state.drawdown_pct = tracker.get_drawdown_pct(reference_quote=ref)
         except Exception:
             log.exception("Failed to compute risk state from tracker")
             return state

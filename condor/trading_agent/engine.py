@@ -81,7 +81,7 @@ class _NullTracker:
     """Stub tracker for experiments (no journal)."""
     def get_total_exposure(self) -> float: return 0.0
     def get_open_executor_count(self) -> int: return 0
-    def get_drawdown_pct(self) -> float: return 0.0
+    def get_drawdown_pct(self, reference_quote: float = 0.0) -> float: return 0.0
 
 
 def get_engine(agent_id: str) -> TickEngine | None:
@@ -164,6 +164,8 @@ class TickEngine:
         if margin > 0 and "max_position_size_quote" not in risk_dict:
             leverage = max(int(self.config.get("leverage", 1) or 1), 1)
             risk_dict["max_position_size_quote"] = margin * leverage
+        if margin > 0 and "drawdown_reference_quote" not in risk_dict:
+            risk_dict["drawdown_reference_quote"] = margin
         risk_limits = RiskLimits.from_dict(risk_dict)
         self.risk = RiskEngine(risk_limits)
         self.provider_registry = ProviderRegistry()
@@ -401,15 +403,44 @@ class TickEngine:
         self._emit("risk_state", **risk_state.to_dict())
 
         if risk_state.is_blocked and not self.is_experiment:
-            self._emit("tick_blocked", reason=risk_state.block_reason)
-            self.journal.append_action(
-                self.journal.tick_count + 1,
-                "tick_blocked",
-                risk_state.block_reason,
+            previous_block_reason = risk_state.block_reason
+            metrics = self._apply_live_journal_metrics()
+
+            risk_state = self.risk.get_state(self.journal)
+            self._emit("risk_state", **risk_state.to_dict())
+
+            if risk_state.is_blocked:
+                tick_num = self.journal.record_tick("blocked: " + risk_state.block_reason)
+                self.journal.write_summary(
+                    tick=tick_num,
+                    status="Blocked",
+                    pnl=metrics["total_pnl"],
+                    open_count=metrics["open_count"],
+                    last_action=("blocked: " + risk_state.block_reason)[:100],
+                )
+                self._emit("tick_blocked", reason=risk_state.block_reason)
+                self.journal.append_action(
+                    tick_num,
+                    "tick_blocked",
+                    risk_state.block_reason,
+                )
+                await self._notify(f"Agent {self.agent_id} blocked: {risk_state.block_reason}")
+                return
+
+            self._emit(
+                "tick_unblocked",
+                previous_reason=previous_block_reason,
+                pnl=metrics["total_pnl"],
+                open_count=metrics["open_count"],
             )
-            self.journal.record_tick("blocked: " + risk_state.block_reason)
-            await self._notify(f"Agent {self.agent_id} blocked: {risk_state.block_reason}")
-            return
+            log.info(
+                "TickEngine %s drawdown block cleared after live metrics sync "
+                "(was: %s; pnl=$%+.2f, open=%d)",
+                self.agent_id,
+                previous_block_reason,
+                metrics["total_pnl"],
+                metrics["open_count"],
+            )
 
         # 5. Build prompt (server credentials are injected via env into MCP process)
         # Cache routine discovery on first tick — routines rarely change mid-session
@@ -592,31 +623,9 @@ class TickEngine:
                 response_summary=response_text[:500],
             )
 
-            skill_pnl = self._last_skill_data.get("total_pnl", 0.0)
-            skill_volume = self._last_skill_data.get("total_volume", 0.0)
-            skill_executors = len(self._last_skill_data.get("executors", []))
-            skill_exposure = self._last_skill_data.get("total_exposure", 0.0)
-
-            open_count = self._last_skill_data.get("open_count", skill_executors)
-            if (
-                self._prev_open_count > 0
-                and open_count < self._prev_open_count
-                and self.journal
-            ):
-                self.journal.append_trade_closed(
-                    tick_num,
-                    prev_open=self._prev_open_count,
-                    new_open=open_count,
-                    pnl=self._last_skill_data.get("total_pnl", 0.0),
-                )
-            self._prev_open_count = open_count
-
-            self.journal.record_snapshot(
-                total_pnl=skill_pnl,
-                total_volume=skill_volume,
-                open_count=skill_executors,
-                position_size=skill_exposure,
-            )
+            metrics = self._apply_live_journal_metrics(tick_for_trade_close=tick_num)
+            skill_pnl = metrics["total_pnl"]
+            skill_executors = metrics["open_count"]
 
             self.journal.save_full_snapshot(
                 tick=tick_num,
@@ -649,6 +658,48 @@ class TickEngine:
             yield event
             if isinstance(event, PromptDone):
                 break
+
+    def _live_execution_metrics(self) -> dict[str, float | int]:
+        """Normalize provider executor payload for journal / risk bookkeeping."""
+        skill_executors = len(self._last_skill_data.get("executors", []))
+        open_count = int(self._last_skill_data.get("open_count", skill_executors))
+        return {
+            "total_pnl": float(self._last_skill_data.get("total_pnl", 0.0)),
+            "total_volume": float(self._last_skill_data.get("total_volume", 0.0)),
+            "open_count": open_count,
+            "executor_rows": skill_executors,
+            "total_exposure": float(self._last_skill_data.get("total_exposure", 0.0)),
+        }
+
+    def _apply_live_journal_metrics(self, *, tick_for_trade_close: int | None = None) -> dict[str, float | int]:
+        """Persist live executor metrics to journal snapshots.
+
+        Called on every session tick (including drawdown-blocked observe ticks) so
+        drawdown and open-position state track the API instead of freezing at the
+        last full agent tick. Returns the metric dict used for summary lines.
+        """
+        metrics = self._live_execution_metrics()
+        if not self.journal:
+            return metrics
+
+        open_count = int(metrics["open_count"])
+        trade_tick = tick_for_trade_close if tick_for_trade_close is not None else self.journal.tick_count + 1
+        if self._prev_open_count > 0 and open_count < self._prev_open_count:
+            self.journal.append_trade_closed(
+                trade_tick,
+                prev_open=self._prev_open_count,
+                new_open=open_count,
+                pnl=float(metrics["total_pnl"]),
+            )
+        self._prev_open_count = open_count
+
+        self.journal.record_snapshot(
+            total_pnl=float(metrics["total_pnl"]),
+            total_volume=float(metrics["total_volume"]),
+            open_count=int(metrics["executor_rows"]),
+            position_size=float(metrics["total_exposure"]),
+        )
+        return metrics
 
     # ------------------------------------------------------------------
     # Client factory

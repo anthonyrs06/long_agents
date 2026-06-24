@@ -17,6 +17,10 @@ class RiskLimitsConfig(BaseModel):
     max_position_size_quote: float = Field(default=500.0, description="Max total position size in quote currency")
     max_open_executors: int = Field(default=5, description="Max simultaneous executors")
     max_drawdown_pct: float = Field(default=-1.0, description="Max drawdown percentage; -1 = disabled")
+    drawdown_reference_quote: float = Field(
+        default=0.0,
+        description="Drawdown denominator in quote (0 = auto from margin_quote, or legacy peak-PnL %)",
+    )
 
 
 class AgentConfig(BaseModel):

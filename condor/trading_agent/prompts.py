@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .risk import format_drawdown_display
 from .strategy import Strategy
 
 BASE_PROMPT_LIVE = """\
@@ -253,11 +254,7 @@ def build_managed_tick_prompt(
     sections.append("\n".join(config_lines))
 
     rs = risk_state
-    max_dd = rs.get("max_drawdown_pct", -1)
-    dd_display = (
-        f"{rs.get('drawdown_pct', 0):.1f}% / {max_dd:.1f}% limit"
-        if max_dd >= 0 else "disabled"
-    )
+    dd_display = format_drawdown_display(rs)
     sections.append("\n".join([
         "[RISK STATE]",
         f"Position Size: ${rs.get('total_exposure', 0):.2f} / ${rs.get('max_position_size', 500):.2f} limit",
@@ -454,8 +451,7 @@ def build_tick_prompt(
 
     # Risk state
     rs = risk_state
-    max_dd = rs.get('max_drawdown_pct', -1)
-    dd_display = f"{rs.get('drawdown_pct', 0):.1f}% / {max_dd:.1f}% limit" if max_dd >= 0 else "disabled"
+    dd_display = format_drawdown_display(rs)
     risk_lines = [
         "[RISK STATE]",
         f"Position Size: ${rs.get('total_exposure', 0):.2f} / ${rs.get('max_position_size', 500):.2f} limit",
