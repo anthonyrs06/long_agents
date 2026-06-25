@@ -28,7 +28,9 @@ from condor.acp.client import (
 from condor.acp.cursor_agent_client import (
     CursorAgentClient,
     is_cursor_agent_key,
+    is_cursor_provider_error,
     is_persistent_provider_key,
+    reset_cursor_bridge,
     resolve_cursor_model,
 )
 from condor.acp.managed_agent_client import (
@@ -60,6 +62,9 @@ _engines: dict[str, "TickEngine"] = {}
 # After this many consecutive tick timeouts, rotate the managed session
 # (wedged hosted sessions otherwise dead-loop silently) and alert the user.
 ROTATE_AFTER_CONSECUTIVE_TIMEOUTS = 3
+
+# Cursor SDK bridge / remote-agent failures — rotate sooner than timeouts.
+ROTATE_AFTER_CONSECUTIVE_CURSOR_ERRORS = 2
 
 # Anthropic / Cursor billing errors — pause the loop instead of dead-looping 300s timeouts.
 _BILLING_ERROR_MARKERS = (
@@ -120,6 +125,7 @@ class TickEngine:
     _pending_directives: list[str] = field(default_factory=list, init=False)
     _cached_routines_section: str | None = field(default=None, init=False, repr=False)
     _consecutive_timeouts: int = field(default=0, init=False)
+    _consecutive_cursor_errors: int = field(default=0, init=False)
     _last_regime: str = field(default="", init=False)
     _conflict_streak: int = field(default=0, init=False)
     _prev_open_count: int = field(default=0, init=False)
@@ -178,6 +184,21 @@ class TickEngine:
         """Start the tick loop as an asyncio task."""
         if self._running:
             return
+
+        agent_key = self.config.get("agent_key") or self.strategy.agent_key
+        if not self.is_experiment and is_cursor_agent_key(agent_key):
+            rotated = await CursorAgentClient.rotate_persisted_agent(
+                self.strategy.agent_dir
+            )
+            if rotated:
+                log.info(
+                    "TickEngine %s: rotated Cursor agent %s for new session_%d",
+                    self.agent_id,
+                    rotated,
+                    self.session_num,
+                )
+            await reset_cursor_bridge()
+
         self._running = True
         self._bot = bot
         self._task = asyncio.create_task(self._loop())
@@ -251,6 +272,7 @@ class TickEngine:
                 try:
                     await self._tick()
                     self._last_error = ""
+                    self._consecutive_cursor_errors = 0
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -260,6 +282,7 @@ class TickEngine:
                     if self.journal:
                         self.journal.append_error(str(e))
                     await self._notify(f"Agent {self.agent_id} tick error: {e}")
+                    await self._handle_cursor_error_streak(e)
 
                 # Single-tick modes: stop after first tick
                 if mode in ("dry_run", "run_once"):
@@ -974,6 +997,47 @@ class TickEngine:
             )
         )
         self._consecutive_timeouts = 0
+
+    async def _handle_cursor_error_streak(self, exc: Exception) -> None:
+        """Track consecutive Cursor SDK failures; rotate bridge + agent after threshold."""
+        if not is_cursor_provider_error(exc):
+            self._consecutive_cursor_errors = 0
+            return
+
+        agent_key = self.config.get("agent_key") or self.strategy.agent_key
+        if not is_cursor_agent_key(agent_key):
+            return
+
+        self._consecutive_cursor_errors += 1
+        n = self._consecutive_cursor_errors
+        if n < ROTATE_AFTER_CONSECUTIVE_CURSOR_ERRORS:
+            return
+
+        rotated = ""
+        try:
+            await reset_cursor_bridge()
+            rotated = await CursorAgentClient.rotate_persisted_agent(
+                self.strategy.agent_dir
+            )
+        except Exception:
+            log.exception("Cursor bridge/agent rotation failed for %s", self.agent_id)
+
+        log.warning(
+            "TickEngine %s: %d consecutive Cursor provider errors%s",
+            self.agent_id,
+            n,
+            f"; rotated agent {rotated}" if rotated else "",
+        )
+        self._emit("bridge_rotated", after_errors=n, old_agent=rotated)
+        await self._notify(
+            f"⚠️ Agent {self.agent_id}: {n} consecutive Cursor SDK errors"
+            + (
+                f" — rotated agent {rotated}; fresh conversation next tick."
+                if rotated
+                else " — check CURSOR_API_KEY and network."
+            )
+        )
+        self._consecutive_cursor_errors = 0
 
     async def _maybe_pause_on_billing_failure(self, response_text: str) -> bool:
         """Stop the tick loop when the LLM provider reports billing exhaustion."""

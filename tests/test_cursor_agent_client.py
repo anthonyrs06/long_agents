@@ -11,8 +11,15 @@ from condor.acp.cursor_agent_client import (
     DEFAULT_CURSOR_MODEL,
     CursorAgentClient,
     is_cursor_agent_key,
+    is_cursor_provider_error,
+    is_recoverable_cursor_error,
+    reset_cursor_bridge,
     resolve_cursor_model,
 )
+
+
+class InternalServerError(Exception):
+    """Stand-in for cursor_sdk.errors.InternalServerError in tests."""
 
 
 class _FakeRun:
@@ -41,16 +48,20 @@ class _FakeRun:
 
 
 class _FakeAgent:
-    def __init__(self, sdk):
+    def __init__(self, sdk, fail_first_send: bool = False):
         self.sdk = sdk
         self.agent_id = sdk.next_agent_id()
         self._send_count = 0
+        self.fail_first_send = fail_first_send
 
     async def send(self, text):
         self.sdk.sent.append(text)
         self._send_count += 1
-        if self._send_count == 1 and "SYSTEM INSTRUCTIONS" in text:
+        if "SYSTEM INSTRUCTIONS" in text:
             return _FakeRun([], status="finished", result="READY")
+        if self.fail_first_send:
+            self.fail_first_send = False
+            raise InternalServerError("internal: internal error")
         return _FakeRun(list(self.sdk.stream_messages))
 
     async def delete(self):
@@ -240,3 +251,73 @@ def test_rotate_persisted_agent(tmp_path):
     assert old == "agent-old"
     state = json.loads(path.read_text())
     assert "agent_id" not in state
+
+
+def test_is_recoverable_cursor_error():
+    assert is_recoverable_cursor_error(InternalServerError("internal: internal error"))
+    assert is_cursor_provider_error("Bridge request failed: ConnectError")
+    assert not is_recoverable_cursor_error(ValueError("nope"))
+
+
+def test_send_recovers_from_internal_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+
+    text_block = SimpleNamespace(type="text", text="FLAT after recovery.")
+    assistant = SimpleNamespace(
+        type="assistant",
+        message=SimpleNamespace(content=[text_block]),
+    )
+
+    sdk = _FakeSDKClient([assistant])
+    bridge = _FakeBridge()
+    agent_dir = tmp_path / "composer_btc_perp_brain"
+    agent_dir.mkdir()
+    state_dir = agent_dir / "state"
+    state_dir.mkdir()
+
+    client = CursorAgentClient(
+        model="composer-2.5",
+        system_prompt="Trade BTC.",
+        agent_name="Composer Brain",
+        slug="composer_btc_perp_brain",
+        agent_dir=agent_dir,
+        persist_session=True,
+        bridge=bridge,
+        sdk_client=sdk,
+    )
+    fingerprint = client._fingerprint([t["name"] for t in bridge.custom_tool_defs])
+    (state_dir / "cursor_agent.json").write_text(
+        json.dumps(
+            {
+                "agent_id": "agent-stale",
+                "agent_fingerprint": fingerprint,
+                "system_bootstrapped": True,
+            }
+        )
+    )
+
+    fail_agent = _FakeAgent(sdk, fail_first_send=True)
+    sdk._agents["agent-stale"] = fail_agent
+
+    async def _resume(agent_id, options):
+        sdk.resumed.append((agent_id, options))
+        agent = sdk._agents[agent_id]
+        agent.agent_id = agent_id
+        return agent
+
+    sdk.agents_api.resume = _resume
+
+    async def _run():
+        await client.start()
+        events = []
+        async for ev in client.prompt_stream("tick 1 data"):
+            events.append(ev)
+        await client.stop()
+        return events
+
+    events = asyncio.run(_run())
+    assert any(isinstance(e, TextChunk) and "FLAT after recovery" in e.text for e in events)
+    assert events[-1].stop_reason == "end_turn"
+    state = json.loads((agent_dir / "state" / "cursor_agent.json").read_text())
+    assert state.get("agent_id", "").startswith("agent-test-")
+    assert "agent-stale" not in state.get("agent_id", "")

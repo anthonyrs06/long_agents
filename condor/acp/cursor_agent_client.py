@@ -48,6 +48,59 @@ _bridge_lock = asyncio.Lock()
 _bridge_client: Any = None
 _bridge_workspace: str = ""
 
+# Substrings that indicate a wedged Cursor SDK bridge or remote agent.
+_RECOVERABLE_ERROR_MARKERS = (
+    "bridge request failed",
+    "internal: internal error",
+    "internalservererror",
+    "connecterror",
+    "remoteprotocolerror",
+)
+
+
+async def reset_cursor_bridge() -> None:
+    """Drop the process-global Cursor SDK bridge so the next tick relaunches it."""
+    global _bridge_client, _bridge_workspace
+    async with _bridge_lock:
+        _bridge_client = None
+        _bridge_workspace = ""
+
+
+def is_recoverable_cursor_error(exc: BaseException) -> bool:
+    """True when resetting the bridge and rotating the remote agent may help."""
+    try:
+        from cursor_sdk import errors as cursor_errors
+
+        if isinstance(
+            exc,
+            (
+                cursor_errors.InternalServerError,
+                getattr(cursor_errors, "ConnectError", type(None)),
+            ),
+        ):
+            return True
+    except ImportError:
+        pass
+
+    try:
+        import httpx
+
+        if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError)):
+            return True
+    except ImportError:
+        pass
+
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in _RECOVERABLE_ERROR_MARKERS)
+
+
+def is_cursor_provider_error(exc_or_text: Any) -> bool:
+    """Detect Cursor SDK / bridge failures from an exception or journal text."""
+    if isinstance(exc_or_text, BaseException):
+        return is_recoverable_cursor_error(exc_or_text)
+    lowered = str(exc_or_text).lower()
+    return any(marker in lowered for marker in _RECOVERABLE_ERROR_MARKERS)
+
 
 def _blocked_result_text(permission_result: dict[str, Any] | None = None) -> str:
     from condor.trading_agent.risk import format_block_result
@@ -113,6 +166,7 @@ class CursorAgentClient:
         self._bootstrap_pending = bool(self.memory_bootstrap)
         self.working_dir = working_dir or os.getcwd()
         self._bridge = bridge or McpToolBridge(mcp_servers, working_dir=self.working_dir)
+        self._injected_sdk = sdk_client
         self._sdk_client = sdk_client
         self._agent = async_agent
         self._agent_id = ""
@@ -160,11 +214,18 @@ class CursorAgentClient:
     # Bridge singleton
     # ------------------------------------------------------------------
 
-    async def _ensure_sdk_client(self) -> Any:
+    async def _ensure_sdk_client(self, force_relaunch: bool = False) -> Any:
         global _bridge_client, _bridge_workspace
-        if self._sdk_client is not None:
+        if self._injected_sdk is not None:
+            self._sdk_client = self._injected_sdk
+            return self._sdk_client
+        if self._sdk_client is not None and not force_relaunch:
             return self._sdk_client
         async with _bridge_lock:
+            if force_relaunch:
+                _bridge_client = None
+                _bridge_workspace = ""
+                self._sdk_client = None
             if _bridge_client is None or _bridge_workspace != self.working_dir:
                 from cursor_sdk import AsyncClient
 
@@ -174,6 +235,34 @@ class CursorAgentClient:
                 _bridge_workspace = self.working_dir
             self._sdk_client = _bridge_client
             return self._sdk_client
+
+    async def _recover_cursor_provider(self) -> None:
+        """Reset bridge + drop persisted agent, then provision a fresh conversation."""
+        await reset_cursor_bridge()
+        self._sdk_client = None
+        self._agent = None
+        self._agent_id = ""
+        if self.agent_dir:
+            await self.rotate_persisted_agent(self.agent_dir)
+        await self._ensure_sdk_client(force_relaunch=True)
+        await self._provision()
+
+    async def _send_with_recovery(self, text: str) -> Any:
+        """Send a user message, recovering once from bridge/agent failures."""
+        assert self._agent is not None, "Cursor agent not provisioned"
+        try:
+            return await self._agent.send(text)
+        except Exception as e:
+            if not is_recoverable_cursor_error(e):
+                raise
+            log.warning(
+                "Cursor send failed for %s (%s); resetting bridge and agent",
+                self.slug,
+                e,
+            )
+            await self._recover_cursor_provider()
+            assert self._agent is not None
+            return await self._agent.send(text)
 
     def _api_key(self) -> str:
         key = os.environ.get("CURSOR_API_KEY", "").strip()
@@ -319,7 +408,7 @@ class CursorAgentClient:
             f"{self.system_prompt}\n\n"
             "Acknowledge with exactly one word: READY"
         )
-        run = await self._agent.send(bootstrap)
+        run = await self._send_with_recovery(bootstrap)
         await run.wait()
 
     @staticmethod
@@ -378,7 +467,14 @@ class CursorAgentClient:
             )
             self._bootstrap_pending = False
 
-        run = await self._agent.send(text)
+        try:
+            run = await self._send_with_recovery(text)
+        except Exception as e:
+            log.warning("Cursor agent send error: %s", e)
+            yield TextChunk(text=f"(cursor session error: {e})")
+            yield PromptDone(stop_reason="error")
+            return
+
         loop = asyncio.get_event_loop()
         start_time = loop.time()
         seen_tools: dict[str, str] = {}
