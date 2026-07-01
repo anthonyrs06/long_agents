@@ -282,7 +282,7 @@ async def get_candles(
 
 
 def _tt_norm_candles(raw) -> list[dict]:
-    """Normalize raw candle payloads to {ts(seconds), h, l, c}, oldest first."""
+    """Normalize raw candle payloads to {ts(seconds), o, h, l, c}, oldest first."""
     if isinstance(raw, dict):
         raw = raw.get("data") or raw.get("candles") or raw.get("result") or []
     out: list[dict] = []
@@ -290,19 +290,38 @@ def _tt_norm_candles(raw) -> list[dict]:
         try:
             if isinstance(c, dict):
                 ts = c.get("timestamp", c.get("t", c.get("time", 0)))
+                o = c.get("open", c.get("o"))
                 h, l, cl = c.get("high", c.get("h")), c.get("low", c.get("l")), c.get("close", c.get("c"))
             elif isinstance(c, (list, tuple)) and len(c) >= 6:
-                ts, h, l, cl = c[0], c[2], c[3], c[4]
+                ts, o, h, l, cl = c[0], c[1], c[2], c[3], c[4]
             else:
                 continue
             ts = float(ts)
             if ts > 1e12:  # milliseconds -> seconds
                 ts /= 1000.0
-            out.append({"ts": ts, "h": float(h), "l": float(l), "c": float(cl)})
+            out.append({"ts": ts, "o": float(o), "h": float(h), "l": float(l), "c": float(cl)})
         except (TypeError, ValueError):
             continue
     out.sort(key=lambda x: x["ts"])
     return out
+
+
+def _tt_apply_heikin_ashi(candles: list[dict]) -> list[dict]:
+    """Replace o/h/l/c with Heikin Ashi values (same transform the HA agents use)."""
+    from condor.trading_agent.indicators import heikin_ashi
+
+    if not candles:
+        return candles
+    ha_o, ha_h, ha_l, ha_c = heikin_ashi(
+        [c["o"] for c in candles],
+        [c["h"] for c in candles],
+        [c["l"] for c in candles],
+        [c["c"] for c in candles],
+    )
+    return [
+        {**c, "o": ha_o[i], "h": ha_h[i], "l": ha_l[i], "c": ha_c[i]}
+        for i, c in enumerate(candles)
+    ]
 
 
 @router.get("/servers/{name}/market/target-trend", response_model=TargetTrendResponse)
@@ -312,6 +331,7 @@ async def get_target_trend(
     trading_pair: str = Query(...),
     interval: str = Query(default="5m"),
     length: int = Query(default=10, ge=1, le=200),
+    candle_type: str = Query(default="standard"),
     user: WebUser = Depends(get_current_user),
 ):
     """Target Trend (Big Beluga) channel + flip signals for chart overlay.
@@ -319,12 +339,14 @@ async def get_target_trend(
     Reuses the same pure-python indicator the trading agents reason on, so the
     chart never drifts from agent behaviour. Returns only post-warm-up bars
     (the channel needs ~400 confirmed bars before it has a value).
+    With candle_type=heikin_ashi the channel is computed on HA candles —
+    matching what HA-configured agents see.
     """
     cm = get_config_manager()
     if not cm.has_server_access(user.id, name):
         raise HTTPException(status_code=403, detail="No access")
 
-    cache_key = (name, connector, trading_pair, interval, length)
+    cache_key = (name, connector, trading_pair, interval, length, candle_type)
     now = time.monotonic()
     cached = _tt_cache.get(cache_key)
     if cached and (now - cached[0]) < _TT_CACHE_TTL:
@@ -341,6 +363,8 @@ async def get_target_trend(
         raise HTTPException(status_code=502, detail=str(e))
 
     candles = _tt_norm_candles(raw)
+    if candle_type == "heikin_ashi":
+        candles = _tt_apply_heikin_ashi(candles)
     empty = TargetTrendResponse(
         connector=connector, trading_pair=trading_pair,
         interval=interval, length=length, points=[], signals=[],

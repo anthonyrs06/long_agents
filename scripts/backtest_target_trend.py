@@ -12,6 +12,12 @@ or any saved bot configuration.
 Example:
     python scripts/backtest_target_trend.py --intervals 5m,15m --days 180
 
+Heikin Ashi mode (--candle-type heikin_ashi) runs a LOCAL simulator instead of
+the engine (which cannot transform candles): TT flips are computed on
+HA-transformed candles while fills happen at raw prices, and a standard-candle
+run through the SAME local simulator is printed alongside for a fair
+comparison.
+
 Take-profit is expressed as **margin ROI** (e.g. 0.10 = +10% on margin) and is
 converted to the engine's price-move barrier via the configured leverage:
     price_take_profit = take_profit_roi / leverage
@@ -128,6 +134,109 @@ def _run_interval(base: str, headers: dict, interval: str, args) -> dict:
     }
 
 
+# ── Local (in-process) simulation — supports Heikin Ashi signal candles ──
+
+_WARMUP_BARS = 650  # TT_MIN_BARS (400) + RMA convergence margin
+_INTERVAL_SEC = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
+
+
+async def _fetch_history(args, interval: str) -> list[dict]:
+    from hummingbot_api_client import HummingbotAPIClient
+
+    interval_sec = _INTERVAL_SEC.get(interval)
+    if not interval_sec:
+        raise ValueError(f"unsupported interval for local mode: {interval}")
+    start = args.start - _WARMUP_BARS * interval_sec
+
+    user, _, password = args.auth.partition(":")
+    client = HummingbotAPIClient(base_url=args.base_url, username=user, password=password)
+    await client.init()
+    try:
+        raw = await client.market_data.get_historical_candles(
+            connector_name=args.connector,
+            trading_pair=args.pair,
+            interval=interval,
+            start_time=start,
+            end_time=args.end,
+        )
+    finally:
+        await client.close()
+
+    if isinstance(raw, dict):
+        raw = raw.get("data") or raw.get("candles") or raw.get("result") or []
+    out = []
+    for c in raw or []:
+        try:
+            if isinstance(c, dict):
+                ts = float(c.get("timestamp", c.get("t", 0)))
+                o, h = float(c.get("open", c.get("o"))), float(c.get("high", c.get("h")))
+                l, cl = float(c.get("low", c.get("l"))), float(c.get("close", c.get("c")))
+            elif isinstance(c, (list, tuple)) and len(c) >= 6:
+                ts, o, h, l, cl = float(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4])
+            else:
+                continue
+            if ts > 1e12:
+                ts /= 1000.0
+            out.append({"ts": ts, "o": o, "h": h, "l": l, "c": cl})
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: x["ts"])
+    return out
+
+
+def _run_interval_local(interval: str, args) -> list[dict]:
+    """Run standard + heikin_ashi through the local simulator for one interval."""
+    import asyncio
+
+    from condor.tt_local_backtest import run_tt_backtest
+
+    try:
+        candles = asyncio.run(_fetch_history(args, interval))
+    except Exception as exc:
+        return [{"interval": interval, "status": "error", "error": f"candle fetch failed: {exc}"}]
+    if len(candles) < _WARMUP_BARS:
+        return [{
+            "interval": interval, "status": "skipped",
+            "error": f"only {len(candles)} bars (need {_WARMUP_BARS} for warm-up)",
+        }]
+
+    window_start_idx = next(
+        (i for i, c in enumerate(candles) if c["ts"] >= args.start), len(candles)
+    )
+    tp_price = args.take_profit_roi / args.leverage
+    sl_price = None if args.stop_loss_roi is None else args.stop_loss_roi / args.leverage
+
+    rows = []
+    for ctype in ("standard", "heikin_ashi"):
+        print(f"[{interval}/{ctype}] simulating locally on {len(candles)} bars...")
+        result = run_tt_backtest(
+            candles,
+            length=args.tt_length,
+            candle_type=ctype,
+            tp_price=tp_price,
+            sl_price=sl_price,
+            trade_cost=args.trade_cost,
+            min_signal_index=window_start_idx,
+        )
+        if result is None:
+            rows.append({"interval": f"{interval}/{ctype}", "status": "error",
+                         "error": "TT warm-up not satisfied"})
+            continue
+        closed = [t for t in result["trades"] if t["reason"] != "open"]
+        rows.append({
+            "interval": f"{interval}/{'HA' if ctype == 'heikin_ashi' else 'std'}",
+            "status": "completed",
+            "task_id": "local",
+            "net_pnl_quote": result["net_pnl_pct"] * args.amount * args.leverage,
+            "net_pnl_pct": result["net_pnl_pct"] * args.leverage,
+            "total_positions": len(closed),
+            "win_signals": result["wins"],
+            "accuracy": result["wins"] / len(closed) if closed else 0.0,
+            "sharpe_ratio": 0.0,  # not computed locally
+        })
+    return rows
+
+
 def _print_report(rows: list[dict], args) -> None:
     tp_price = args.take_profit_roi / args.leverage
     print("\n" + "=" * 72)
@@ -185,6 +294,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--time-limit", type=int, default=None, dest="time_limit",
                    help="optional time-limit barrier in seconds; omitted = none")
     p.add_argument("--trade-cost", type=float, default=0.0002, dest="trade_cost")
+    p.add_argument("--candle-type", default="standard", dest="candle_type",
+                   choices=("standard", "heikin_ashi"),
+                   help="heikin_ashi runs a LOCAL simulator (TT flips on HA candles, "
+                        "fills at raw prices) with a standard run alongside for comparison")
     p.add_argument("--timeout", type=int, default=1200,
                    help="poll timeout per interval (seconds); 180d/1m backtests take ~12-15 min each")
     args = p.parse_args(argv)
@@ -199,7 +312,10 @@ def main(argv: list[str]) -> int:
     headers = _headers(args.auth)
     intervals = [s.strip() for s in args.intervals.split(",") if s.strip()]
 
-    rows = [_run_interval(base, headers, interval, args) for interval in intervals]
+    if args.candle_type == "heikin_ashi":
+        rows = [row for interval in intervals for row in _run_interval_local(interval, args)]
+    else:
+        rows = [_run_interval(base, headers, interval, args) for interval in intervals]
     _print_report(rows, args)
 
     completed = [r for r in rows if r["status"] == "completed"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 
 __all__ = [
+    "heikin_ashi",
     "rsi",
     "ema",
     "atr",
@@ -29,6 +30,40 @@ __all__ = [
     "drop_unconfirmed_candle",
     "TT_MIN_BARS",
 ]
+
+
+def heikin_ashi(
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Transform regular OHLC series into Heikin Ashi series.
+
+    Standard recursion (matches TradingView / Pine and the frontend
+    ``toHeikinAshi`` — shared test fixtures keep them provably identical):
+        haClose = (open + high + low + close) / 4
+        haOpen  = (prevHaOpen + prevHaClose) / 2   (first bar: (open+close)/2)
+        haHigh  = max(high, haOpen, haClose)
+        haLow   = min(low, haOpen, haClose)
+
+    HA bar N depends on HA bar N-1, so always transform the full series from
+    the earliest bar. Returns (ha_opens, ha_highs, ha_lows, ha_closes).
+    """
+    ha_o: list[float] = []
+    ha_h: list[float] = []
+    ha_l: list[float] = []
+    ha_c: list[float] = []
+    for i in range(len(closes)):
+        ha_close = (opens[i] + highs[i] + lows[i] + closes[i]) / 4.0
+        ha_open = (
+            (opens[i] + closes[i]) / 2.0 if i == 0 else (ha_o[-1] + ha_c[-1]) / 2.0
+        )
+        ha_o.append(ha_open)
+        ha_h.append(max(highs[i], ha_open, ha_close))
+        ha_l.append(min(lows[i], ha_open, ha_close))
+        ha_c.append(ha_close)
+    return ha_o, ha_h, ha_l, ha_c
 
 
 def rsi(closes: list[float], period: int = 14) -> float | None:

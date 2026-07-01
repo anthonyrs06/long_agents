@@ -982,10 +982,12 @@ export const api = {
     pair: string,
     interval = "5m",
     length = 10,
+    candleType: "standard" | "heikin_ashi" = "standard",
   ) =>
     apiFetch<TargetTrendResponse>(
       `/api/v1/servers/${server}/market/target-trend?connector=${connector}` +
-        `&trading_pair=${pair}&interval=${interval}&length=${length}`,
+        `&trading_pair=${pair}&interval=${interval}&length=${length}` +
+        `&candle_type=${candleType}`,
     ),
 
   // ── Agents ──
