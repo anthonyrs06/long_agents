@@ -481,72 +481,8 @@ async def manage_notes(
     return await notes.manage_notes(action, key, value)
 
 
-# ---------------------------------------------------------------------------
-# Backward-compatibility aliases for journal tools
-# ---------------------------------------------------------------------------
-
-
-@mcp.tool()
-@handle_errors("journal read")
-async def trading_agent_journal_read(
-    agent_id: str,
-    section: str = "recent",
-    max_entries: int = 30,
-) -> dict:
-    """Read the trading agent's journal.
-
-    Args:
-        agent_id: The trading agent instance ID.
-        section: What to read:
-                 "recent" (last 10 decisions from run snapshots),
-                 "learnings" (all learnings, max 20),
-                 "summary" (current status one-liner),
-                 "state" (alias for summary),
-                 "full" (entire journal),
-                 "runs" (list recent run snapshots),
-                 "run:N" (read specific run snapshot, e.g. "run:3").
-        max_entries: Max entries for recent/runs (default 30).
-
-    Returns:
-        {"content": "<journal text>"} or {"runs": [...]} for runs listing.
-    """
-    return trading_agent.journal_read(agent_id, section, max_entries)
-
-
-@mcp.tool()
-@handle_errors("journal write")
-async def trading_agent_journal_write(
-    agent_id: str,
-    entry_type: str,
-    text: str,
-    reasoning: str = "",
-    risk_note: str = "",
-    tick: int = 0,
-    category: str = "",
-) -> dict:
-    """Write to the trading agent's journal. Keep entries SHORT (one line).
-
-    Args:
-        agent_id: The trading agent instance ID.
-        entry_type: "action", "learning", or "state".
-            - "action": What you did this tick (auto-trimmed to last 10).
-            - "learning": A new insight. Duplicates are auto-filtered. Only write
-              if this is genuinely new and not already in learnings (max 20).
-            - "state": Overwrite the current state snapshot (e.g. price, position, grids).
-        text: The entry content. Keep it to ONE short line.
-        reasoning: One-sentence reasoning (for actions only).
-        risk_note: Optional risk note (for actions only).
-        tick: Current tick number (for actions only).
-        category: Learning category: "market" (observations, patterns, volatility)
-            or "execution" (errors, fills, timing). Only used when entry_type="learning".
-            Defaults to "market".
-
-    Returns:
-        {"written": true}
-    """
-    return trading_agent.journal_write(
-        agent_id, entry_type, text, reasoning, risk_note, tick, category,
-    )
+# NOTE: trading_agent_journal_read / trading_agent_journal_write are defined
+# above with local engine-aware implementations (see Trading Agent Tools).
 
 
 if __name__ == "__main__":
