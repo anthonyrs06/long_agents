@@ -11,7 +11,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   api,
@@ -412,6 +412,10 @@ export function DeployBotDialog({
     },
   });
 
+  // Close only when the press started on the backdrop (drag-select inside the
+  // dialog releasing over the backdrop must not dismiss it).
+  const backdropMouseDown = useRef(false);
+
   const handleClose = () => {
     setStep(1);
     setSelected(new Set());
@@ -428,7 +432,12 @@ export function DeployBotDialog({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
-      onClick={handleClose}
+      onMouseDown={(e) => {
+        backdropMouseDown.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDown.current && e.target === e.currentTarget) handleClose();
+      }}
     >
       <div
         className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] shadow-2xl"

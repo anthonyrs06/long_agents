@@ -943,6 +943,8 @@ function StopConfirmDialog({
   onCancel: () => void;
 }) {
   const [keepPosition, setKeepPosition] = useState(false);
+  // Close only when the press started on the backdrop (see StartSessionDialog).
+  const backdropMouseDown = useRef(false);
   const count = ids.length;
 
   const handleSubmit = (e: FormEvent) => {
@@ -951,7 +953,15 @@ function StopConfirmDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onCancel}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+      onMouseDown={(e) => {
+        backdropMouseDown.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDown.current && e.target === e.currentTarget) onCancel();
+      }}
+    >
       <div
         className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-xl p-6 w-full max-w-sm space-y-4"
         onClick={(e) => e.stopPropagation()}

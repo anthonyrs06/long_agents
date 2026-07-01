@@ -7,7 +7,7 @@ import {
   Plus,
   Zap,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { type AgentSummary, type RunningInstance, api } from "@/lib/api";
@@ -110,6 +110,8 @@ function CreateAgentDialog({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [defaultContext, setDefaultContext] = useState("");
+  // Close only when the press started on the backdrop (see StartSessionDialog).
+  const backdropMouseDown = useRef(false);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -127,7 +129,15 @@ function CreateAgentDialog({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+      onMouseDown={(e) => {
+        backdropMouseDown.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDown.current && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         className="w-full max-w-md rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}

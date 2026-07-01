@@ -9,7 +9,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { api } from "@/lib/api";
 
@@ -30,15 +30,32 @@ export function StartSessionDialog({
 }) {
   const queryClient = useQueryClient();
   const riskDefaults = (agentConfig.risk_limits || {}) as Record<string, unknown>;
+  // Margin-sized agents (perps): margin x leverage drives notional, prompt
+  // [SIZING], and the default max-position risk limit.
+  const usesMarginSizing = Number(agentConfig.margin_quote ?? 0) > 0;
 
-  const [executionMode, setExecutionMode] = useState<"dry_run" | "run_once" | "loop">("loop");
+  // Seed every field from agent.md's default_config so the dialog reflects the
+  // agent's deliberate defaults; launch-time edits still override on submit.
+  const seededMode: "dry_run" | "run_once" | "loop" =
+    agentConfig.execution_mode === "dry_run" || agentConfig.execution_mode === "run_once"
+      ? agentConfig.execution_mode
+      : "loop";
+  const [executionMode, setExecutionMode] = useState<"dry_run" | "run_once" | "loop">(seededMode);
   const [context, setContext] = useState(defaultContext);
   const [serverName, setServerName] = useState((agentConfig.server_name as string) || "");
   const [totalAmountQuote, setTotalAmountQuote] = useState(String(agentConfig.total_amount_quote ?? 100));
+  const [marginQuote, setMarginQuote] = useState(String(agentConfig.margin_quote ?? 1000));
+  const [leverage, setLeverage] = useState(String(agentConfig.leverage ?? 1));
   const [frequencySec, setFrequencySec] = useState(String(agentConfig.frequency_sec ?? 60));
   const [maxPositionSize, setMaxPositionSize] = useState(String(riskDefaults.max_position_size_quote ?? 500));
   const [maxOpenExecutors, setMaxOpenExecutors] = useState(String(riskDefaults.max_open_executors ?? 5));
   const [maxDrawdown, setMaxDrawdown] = useState(String(riskDefaults.max_drawdown_pct ?? -1));
+  // Close only when the press STARTED on the backdrop — a drag that begins in
+  // an input (e.g. selecting text) and releases over the backdrop must not
+  // dismiss the dialog (browsers fire click on the common ancestor).
+  const backdropMouseDown = useRef(false);
+
+  const notional = (Number(marginQuote) || 0) * (Number(leverage) || 1);
 
   const { data: servers } = useQuery({
     queryKey: ["servers"],
@@ -48,18 +65,26 @@ export function StartSessionDialog({
 
   const startMut = useMutation({
     mutationFn: () => {
+      const riskLimits: Record<string, unknown> = {
+        max_open_executors: Number(maxOpenExecutors) || 5,
+        max_drawdown_pct: Number(maxDrawdown),
+      };
       const config: Record<string, unknown> = {
         server_name: serverName,
-        total_amount_quote: Number(totalAmountQuote) || 100,
         frequency_sec: Number(frequencySec) || 60,
         execution_mode: executionMode,
-        risk_limits: {
-          max_position_size_quote: Number(maxPositionSize) || 500,
-          max_open_executors: Number(maxOpenExecutors) || 5,
-          max_drawdown_pct: Number(maxDrawdown),
-        },
+        risk_limits: riskLimits,
       };
-      return api.startAgent(slug, config, context);
+      if (usesMarginSizing) {
+        // Backend derives max_position_size_quote = margin x leverage
+        config.margin_quote = Number(marginQuote) || 0;
+        config.leverage = Number(leverage) || 1;
+        config.total_amount_quote = Number(marginQuote) || 100;
+      } else {
+        config.total_amount_quote = Number(totalAmountQuote) || 100;
+        riskLimits.max_position_size_quote = Number(maxPositionSize) || 500;
+      }
+      return api.startAgent(slug, config, context, executionMode === "loop");
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["agent", slug] });
@@ -74,7 +99,15 @@ export function StartSessionDialog({
   const labelClass = "mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-[var(--color-text-muted)]";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+      onMouseDown={(e) => {
+        backdropMouseDown.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDown.current && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -156,37 +189,88 @@ export function StartSessionDialog({
             </select>
           </div>
 
-          {/* Budget + Frequency row */}
-          <div className={`grid gap-4 ${executionMode === "loop" ? "grid-cols-2" : "grid-cols-1"}`}>
+          {/* Sizing row: margin x leverage for perp agents, flat budget otherwise */}
+          {usesMarginSizing ? (
             <div>
-              <label className={labelClass}>
-                Budget (USDT)
-              </label>
-              <input
-                type="number"
-                min={1}
-                step={10}
-                value={totalAmountQuote}
-                onChange={(e) => setTotalAmountQuote(e.target.value)}
-                className={inputClass}
-              />
+              <div className={`grid gap-4 ${executionMode === "loop" ? "grid-cols-3" : "grid-cols-2"}`}>
+                <div>
+                  <label className={labelClass}>Margin ($)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    step={100}
+                    value={marginQuote}
+                    onChange={(e) => setMarginQuote(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>Leverage (x)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={leverage}
+                    onChange={(e) => setLeverage(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+                {executionMode === "loop" && (
+                  <div>
+                    <label className={labelClass}>
+                      <Clock className="h-3.5 w-3.5" />
+                      Frequency (sec)
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      value={frequencySec}
+                      onChange={(e) => setFrequencySec(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+              </div>
+              <p className="mt-2 text-xs text-[var(--color-text-muted)]">
+                Notional per trade:{" "}
+                <span className="font-medium text-[var(--color-text)]">
+                  ${notional.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                </span>{" "}
+                (margin × leverage) — also used as the max position risk limit.
+              </p>
             </div>
-            {executionMode === "loop" && (
+          ) : (
+            <div className={`grid gap-4 ${executionMode === "loop" ? "grid-cols-2" : "grid-cols-1"}`}>
               <div>
                 <label className={labelClass}>
-                  <Clock className="h-3.5 w-3.5" />
-                  Frequency (sec)
+                  Budget (USDT)
                 </label>
                 <input
                   type="number"
-                  min={10}
-                  value={frequencySec}
-                  onChange={(e) => setFrequencySec(e.target.value)}
+                  min={1}
+                  step={10}
+                  value={totalAmountQuote}
+                  onChange={(e) => setTotalAmountQuote(e.target.value)}
                   className={inputClass}
                 />
               </div>
-            )}
-          </div>
+              {executionMode === "loop" && (
+                <div>
+                  <label className={labelClass}>
+                    <Clock className="h-3.5 w-3.5" />
+                    Frequency (sec)
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    value={frequencySec}
+                    onChange={(e) => setFrequencySec(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Risk Limits */}
           <div>
@@ -194,17 +278,19 @@ export function StartSessionDialog({
               <Zap className="h-3.5 w-3.5" />
               Risk Limits
             </label>
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <span className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Max Position ($)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={maxPositionSize}
-                  onChange={(e) => setMaxPositionSize(e.target.value)}
-                  className={inputClass}
-                />
-              </div>
+            <div className={`grid gap-3 ${usesMarginSizing ? "grid-cols-2" : "grid-cols-3"}`}>
+              {!usesMarginSizing && (
+                <div>
+                  <span className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Max Position ($)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={maxPositionSize}
+                    onChange={(e) => setMaxPositionSize(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+              )}
               <div>
                 <span className="mb-1 block text-[10px] text-[var(--color-text-muted)]">Max Executors</span>
                 <input
