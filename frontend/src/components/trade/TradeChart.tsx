@@ -6,6 +6,7 @@ import { api, type ConsolidatedPosition } from "@/lib/api";
 import { candleStore } from "@/lib/candle-store";
 import type { ExtraLine } from "@/components/executor/types";
 import { getExecutorColor, type ExecutorOverlay } from "@/lib/executor-overlays";
+import { toHeikinAshi } from "@/lib/heikinAshi";
 import { getThemeColors, pnlHexColor, sideColor } from "@/lib/theme-colors";
 
 type PickField = "start" | "end" | "limit" | null;
@@ -113,6 +114,26 @@ export function TradeChart({
   const ttSeriesRef = useRef<import("lightweight-charts").ISeriesApi<"Line">[]>([]);
   const ttMarkersRef = useRef<import("lightweight-charts").ISeriesMarkersPluginApi<import("lightweight-charts").Time> | null>(null);
   const [showTargetTrend, setShowTargetTrend] = useState(true);
+  // Candle rendering type: standard OHLC or Heikin Ashi (display-only transform)
+  const [candleType, setCandleType] = useState<"standard" | "heikin_ashi">(() => {
+    try {
+      return localStorage.getItem("trade-chart-candle-type") === "heikin_ashi"
+        ? "heikin_ashi"
+        : "standard";
+    } catch {
+      return "standard";
+    }
+  });
+  const candleTypeRef = useRef(candleType);
+  candleTypeRef.current = candleType;
+  const setCandleTypePersisted = (t: "standard" | "heikin_ashi") => {
+    setCandleType(t);
+    try {
+      localStorage.setItem("trade-chart-candle-type", t);
+    } catch {
+      /* private mode etc. */
+    }
+  };
 
   // ── Candle data from the singleton store (WS live + cached) ──
   const { candles, mergeCandles, setDuration } = useCandleStore(server, connector, pair, interval);
@@ -221,6 +242,9 @@ export function TradeChart({
         }
         const data = param.seriesData.get(series);
         if (data && "close" in data) {
+          // NOTE: in Heikin Ashi mode this close is a DERIVED price, not the
+          // market close. Fine as a fallback — cursorPriceRef below prefers
+          // coordinateToPrice (real y-axis price) for click-to-set.
           crosshairPriceRef.current = (data as { close: number }).close;
         } else if (param.point.y !== undefined) {
           const price = series.coordinateToPrice(param.point.y);
@@ -489,7 +513,8 @@ export function TradeChart({
   useEffect(() => {
     if (!chartReady || !seriesRef.current || !candles.length) return;
 
-    const mapped = candles.map((c) => ({
+    const source = candleType === "heikin_ashi" ? toHeikinAshi(candles) : candles;
+    const mapped = source.map((c) => ({
       time: c.timestamp as import("lightweight-charts").UTCTimestamp,
       open: c.open,
       high: c.high,
@@ -502,7 +527,7 @@ export function TradeChart({
       chartRef.current?.timeScale().fitContent();
       initializedRef.current = true;
     }
-  }, [candles, chartReady]);
+  }, [candles, chartReady, candleType]);
 
   // ── Target Trend overlay (Big Beluga band channel + flip markers) ──
   // Server-computed from the same indicator the agents reason on, so the chart
@@ -533,7 +558,9 @@ export function TradeChart({
     const colors = getChartColors();
 
     api
-      .getTargetTrend(server, connector, pair, interval)
+      // In HA mode, request HA-computed TT so the overlay matches what an
+      // HA-configured agent reasons on (bands drawn in HA price space).
+      .getTargetTrend(server, connector, pair, interval, 10, candleType)
       .then((tt) => {
         if (cancelled || !chartRef.current || !chartModuleRef.current || !seriesRef.current) return;
         if (!tt.points.length) return;
@@ -567,7 +594,7 @@ export function TradeChart({
       .catch(() => { /* overlay is best-effort; never block the chart */ });
 
     return () => { cancelled = true; clear(); };
-  }, [chartReady, server, connector, pair, interval, showTargetTrend]);
+  }, [chartReady, server, connector, pair, interval, showTargetTrend, candleType]);
 
   // ── Real-time last candle update via candle store listener ──
   useEffect(() => {
@@ -576,7 +603,11 @@ export function TradeChart({
 
     const removeListener = candleStore.onUpdate(key, (updated) => {
       if (!seriesRef.current || !updated.length) return;
-      const last = updated[updated.length - 1];
+      // HA bar N depends on HA bar N-1, so transform the full series and take
+      // the last bar — pushing the raw candle onto an HA series would be wrong.
+      const source =
+        candleTypeRef.current === "heikin_ashi" ? toHeikinAshi(updated) : updated;
+      const last = source[source.length - 1];
       seriesRef.current.update({
         time: last.timestamp as import("lightweight-charts").UTCTimestamp,
         open: last.open,
@@ -1011,6 +1042,33 @@ export function TradeChart({
         >
           Target Trend
         </button>
+        {/* Candle type toggle: standard OHLC vs Heikin Ashi (display-only) */}
+        <div className="absolute left-2 top-11 z-30 flex overflow-hidden rounded-md border border-[var(--color-border)] bg-[var(--color-surface)]/80 text-xs font-medium backdrop-blur">
+          <button
+            type="button"
+            onClick={() => setCandleTypePersisted("standard")}
+            title="Standard OHLC candles"
+            className={`px-2 py-1 transition-colors ${
+              candleType === "standard"
+                ? "bg-[var(--color-primary)]/15 text-[var(--color-primary)]"
+                : "text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+            }`}
+          >
+            Candles
+          </button>
+          <button
+            type="button"
+            onClick={() => setCandleTypePersisted("heikin_ashi")}
+            title="Heikin Ashi candles (smoothed, display-only)"
+            className={`px-2 py-1 transition-colors ${
+              candleType === "heikin_ashi"
+                ? "bg-[var(--color-primary)]/15 text-[var(--color-primary)]"
+                : "text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+            }`}
+          >
+            Heikin Ashi
+          </button>
+        </div>
         {/* Candle-load status overlay — only when there's nothing to draw */}
         {candles.length === 0 && loadState !== "ok" && (
           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-4">
