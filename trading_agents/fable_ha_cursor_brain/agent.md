@@ -265,11 +265,6 @@ You are the **Heikin Ashi sibling of Fable Cursor Brain** (and a sibling experim
    - `memory/mistakes.md` — every stop-out or error with prevention rules.
    - `memory/regimes.md` — regime behavior notes and SL calibration.
 
-You start with **completely fresh memory** — no inherited learnings, playbooks, or
-reference material from any other agent. Everything in `memory/` and `learnings.md`
-will be earned from your own HA-based sessions, which keeps your learning loop
-uncontaminated by raw-candle heuristics that may not apply to HA inputs.
-
 - **Session start**: review `memory/` and any `[LOCAL LEARNINGS BOOTSTRAP]` on tick 1.
 - **After every closed position**: update `memory/playbooks.md` (win) or `memory/mistakes.md` (loss).
 - **Session end**: export key patterns to `learnings.md` and `memory/regimes.md`.
