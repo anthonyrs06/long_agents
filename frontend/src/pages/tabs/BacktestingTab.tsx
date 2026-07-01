@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { IChartApi } from "lightweight-charts";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -24,6 +24,13 @@ import remarkGfm from "remark-gfm";
 import { useServer } from "@/hooks/useServer";
 import { useTheme } from "@/hooks/useTheme";
 import { api, type BacktestAnalysis } from "@/lib/api";
+import {
+  barsInRange,
+  minDaysForTargetTrend,
+  suggestPresetForInterval,
+  validateBacktestRange,
+  validateResolutionCompatibility,
+} from "@/lib/backtestIntervals";
 import {
   barrierToPositionPct,
   formatTpSlHint,
@@ -141,6 +148,17 @@ function formatMetricUsd(value: number): string {
 
 function formatMetricFixed(value: number, digits: number): string {
   return Number.isFinite(value) ? value.toFixed(digits) : "\u2014";
+}
+
+function getConnectorBacktestWarning(connector: string): string | null {
+  const normalized = connector.toLowerCase();
+  if (normalized.includes("binance")) {
+    return "Binance is geo-blocked in many regions. Use okx_perpetual for backtests.";
+  }
+  if (normalized.includes("hyperliquid")) {
+    return "Hyperliquid is not supported by the backtest engine. Use okx_perpetual as a proxy.";
+  }
+  return null;
 }
 
 function resolveTradeCost(
@@ -821,8 +839,8 @@ export function BacktestingTab() {
   const [rsiShortThreshold, setRsiShortThreshold] = useState(70);
   const [ttEnabled, setTtEnabled] = useState(true);
   const [ttLength, setTtLength] = useState(10);
-  const [ttSignalMode, setTtSignalMode] = useState<"flip" | "state" | "off">("state");
-  const [ttRequireRsi, setTtRequireRsi] = useState(true);
+  const [ttSignalMode, setTtSignalMode] = useState<"flip" | "state" | "off">("flip");
+  const [ttRequireRsi, setTtRequireRsi] = useState(false);
   const [leverage, setLeverage] = useState(5);
   const [marginQuote, setMarginQuote] = useState(1000);
   const [stopLossPct, setStopLossPct] = useState(10);
@@ -837,9 +855,10 @@ export function BacktestingTab() {
   const [configDropdownOpen, setConfigDropdownOpen] = useState(false);
   const [configSearch, setConfigSearch] = useState("");
   const [activePreset, setActivePreset] = useState<string | null>("1M");
+  const [advancedSimOpen, setAdvancedSimOpen] = useState(false);
   const [pinnedTaskId, setPinnedTaskId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const loadedStrategyConfigId = useRef<string | null>(null);
+  const [strategyConfigLoadedId, setStrategyConfigLoadedId] = useState<string | null>(null);
 
   // Available configs
   const { data: configsData } = useQuery({
@@ -907,20 +926,20 @@ export function BacktestingTab() {
     setConfigId(preferred?.id ?? configsData.configs[0].id);
   }, [configsData, configId]);
 
+  useEffect(() => {
+    setStrategyConfigLoadedId(null);
+  }, [configId]);
+
   // Populate strategy settings once per config selection (avoid refetch wiping edits).
   useEffect(() => {
     if (!configId || !configDetail?.config) return;
-    if (loadedStrategyConfigId.current === configId) return;
-    loadedStrategyConfigId.current = configId;
+    if (strategyConfigLoadedId === configId) return;
     const cfg = configDetail.config;
     const interval = String(cfg.interval ?? "15m");
     if (isSupportedResolution(interval)) {
       setSignalInterval(interval);
     }
-    const savedSimResolution = String(cfg.backtesting_resolution ?? "1m");
-    if (isSupportedResolution(savedSimResolution)) {
-      setSimulationResolution(savedSimResolution);
-    }
+    setSimulationResolution("1m");
     if (cfg.rsi_length !== undefined) {
       setRsiLength(numField(cfg.rsi_length, 14));
     }
@@ -956,7 +975,8 @@ export function BacktestingTab() {
     if (cfg.take_profit !== undefined) {
       setTakeProfitPct(barrierToPositionPct(numField(cfg.take_profit, 0.02), cfgLeverage));
     }
-  }, [configId, configDetail]);
+    setStrategyConfigLoadedId(configId);
+  }, [configId, configDetail, strategyConfigLoadedId]);
 
   const isDirectionalConfig =
     configDetail?.controller_type === "directional_trading" ||
@@ -1022,9 +1042,34 @@ export function BacktestingTab() {
   const positionNotionalQuote = marginQuote * Math.max(leverage, 1);
 
   // Submit mutation
+  const backtestRangeValidation = useMemo(() => {
+    const startTs = dateToStartTs(startDate);
+    const endTs = dateToEndTs(endDate);
+    const warmupError = validateBacktestRange(startTs, endTs, signalInterval, ttEnabled);
+    if (warmupError) return warmupError;
+    return validateResolutionCompatibility(signalInterval, simulationResolution);
+  }, [startDate, endDate, signalInterval, simulationResolution, ttEnabled]);
+
+  const suggestedPreset = useMemo(
+    () => (ttEnabled ? suggestPresetForInterval(signalInterval) : null),
+    [signalInterval, ttEnabled],
+  );
+
+  const warmupHint = useMemo(() => {
+    if (!ttEnabled) return null;
+    const needDays = minDaysForTargetTrend(signalInterval);
+    const startTs = dateToStartTs(startDate);
+    const endTs = dateToEndTs(endDate);
+    const bars = barsInRange(startTs, endTs, signalInterval);
+    return `${signalInterval} needs ~${needDays} days (${bars} bars in range)`;
+  }, [signalInterval, startDate, endDate, ttEnabled]);
+
   const submitMutation = useMutation({
-    mutationFn: () =>
-      api.submitBacktest(server!, {
+    mutationFn: () => {
+      if (backtestRangeValidation) {
+        throw new Error(backtestRangeValidation);
+      }
+      return api.submitBacktest(server!, {
         config_id: configId,
         start_time: dateToStartTs(startDate),
         end_time: dateToEndTs(endDate),
@@ -1035,7 +1080,8 @@ export function BacktestingTab() {
         entry_fee_type: entryFeeType,
         exit_fee_type: exitFeeType,
         config_overrides: buildConfigOverrides(),
-      }),
+      });
+    },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["backtest-tasks", server] });
       if (data.task_id) setSelectedTaskId(data.task_id);
@@ -1047,7 +1093,7 @@ export function BacktestingTab() {
     mutationFn: () =>
       api.updateConfig(server!, configId, buildSavedConfigPatch()),
     onSuccess: () => {
-      loadedStrategyConfigId.current = null;
+      setStrategyConfigLoadedId(null);
       queryClient.invalidateQueries({ queryKey: ["available-configs", server] });
       queryClient.invalidateQueries({ queryKey: ["config-detail", server, configId] });
       setToast("Settings saved for future runs");
@@ -1110,8 +1156,14 @@ export function BacktestingTab() {
       configId: String(innerConfig.id ?? config.config_id ?? ""),
       tradingPair: String(innerConfig.trading_pair ?? config.trading_pair ?? ""),
       connector: String(innerConfig.connector_name ?? config.connector_name ?? ""),
-      signalInterval: String(innerConfig.interval ?? config.interval ?? ""),
+      strategyTimeframe: String(innerConfig.interval ?? config.interval ?? ""),
       simulationResolution: String(config.backtesting_resolution ?? ""),
+      ttSignalMode: String(innerConfig.tt_signal_mode ?? config.tt_signal_mode ?? ""),
+      ttRequireRsi:
+        innerConfig.tt_require_rsi === true ||
+        innerConfig.tt_require_rsi === "true" ||
+        config.tt_require_rsi === true ||
+        config.tt_require_rsi === "true",
       startTime: (config.start_time as number) ?? 0,
       endTime: (config.end_time as number) ?? 0,
     };
@@ -1142,15 +1194,23 @@ export function BacktestingTab() {
     }, {});
 
   // Reason why button is disabled
+  const connectorWarning = selectedConfig
+    ? getConnectorBacktestWarning(selectedConfig.connector_name ?? "")
+    : null;
+
   const disabledReason = !configId
     ? "Select a controller config first"
-    : configDetailLoading
-      ? "Loading config settings..."
-      : configId && !configDetail
+    : backtestRangeValidation
+      ? backtestRangeValidation
+      : configDetailLoading
         ? "Loading config settings..."
-        : submitMutation.isPending
-          ? "Backtest is being submitted..."
-          : null;
+        : configId && !configDetail
+          ? "Loading config settings..."
+          : strategyConfigLoadedId !== configId
+            ? "Loading config settings..."
+            : submitMutation.isPending
+              ? "Backtest is being submitted..."
+              : null;
 
   return (
     <div className="space-y-5">
@@ -1241,6 +1301,11 @@ export function BacktestingTab() {
                 </>
               )}
             </div>
+            {connectorWarning && (
+              <p className="mt-2 text-[11px] text-amber-400/90 leading-snug">
+                {connectorWarning}
+              </p>
+            )}
           </div>
 
           {/* Middle: Parameters group */}
@@ -1275,8 +1340,15 @@ export function BacktestingTab() {
                       className={`px-2.5 py-1 text-xs font-medium transition-colors ${
                         activePreset === label
                           ? "bg-[var(--color-primary)]/15 text-[var(--color-primary)]"
-                          : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]"
+                          : suggestedPreset === label && backtestRangeValidation
+                            ? "bg-amber-500/15 text-amber-400"
+                            : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]"
                       }`}
+                      title={
+                        suggestedPreset === label && backtestRangeValidation
+                          ? `Try ${label} for ${signalInterval} Target Trend warmup`
+                          : undefined
+                      }
                     >
                       {label}
                     </button>
@@ -1285,13 +1357,13 @@ export function BacktestingTab() {
               </div>
             </div>
 
-            {/* Signal interval (RSI + Target Trend candles) */}
+            {/* Strategy timeframe (RSI + Target Trend candles) */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
-                Signal Interval
+                Strategy Timeframe
               </label>
               <p className="mb-1.5 text-[10px] text-[var(--color-text-muted)]">
-                Candle size for RSI and Target Trend signals (saved with config)
+                Candle size for RSI and Target Trend signals
               </p>
               <div className="flex rounded-md border border-[var(--color-border)] overflow-hidden w-fit">
                 {RESOLUTIONS.map((r) => (
@@ -1308,31 +1380,45 @@ export function BacktestingTab() {
                   </button>
                 ))}
               </div>
+              {warmupHint && (
+                <p className="mt-1.5 text-[10px] text-[var(--color-text-muted)]">{warmupHint}</p>
+              )}
             </div>
 
-            {/* Simulation resolution (TP/SL price checks) */}
+            {/* Advanced: simulation resolution (defaults to 1m) */}
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
-                Simulation Resolution
-              </label>
-              <p className="mb-1.5 text-[10px] text-[var(--color-text-muted)]">
-                Finer candles for TP/SL and fill simulation (independent of RSI interval)
-              </p>
-              <div className="flex rounded-md border border-[var(--color-border)] overflow-hidden w-fit">
-                {RESOLUTIONS.map((r) => (
-                  <button
-                    key={`sim-${r}`}
-                    onClick={() => setSimulationResolution(r)}
-                    className={`px-3 py-2 text-xs font-medium transition-colors ${
-                      simulationResolution === r
-                        ? "bg-[var(--color-primary)] text-white"
-                        : "bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
-                    }`}
-                  >
-                    {r}
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                onClick={() => setAdvancedSimOpen((open) => !open)}
+                className="mb-1.5 flex items-center gap-1 text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide hover:text-[var(--color-text)]"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${advancedSimOpen ? "rotate-180" : ""}`}
+                />
+                Advanced
+              </button>
+              {advancedSimOpen && (
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-text-muted)]">
+                    Simulation Resolution (default 1m for TP/SL fidelity)
+                  </label>
+                  <div className="flex rounded-md border border-[var(--color-border)] overflow-hidden w-fit">
+                    {RESOLUTIONS.map((r) => (
+                      <button
+                        key={`sim-${r}`}
+                        onClick={() => setSimulationResolution(r)}
+                        className={`px-3 py-2 text-xs font-medium transition-colors ${
+                          simulationResolution === r
+                            ? "bg-[var(--color-primary)] text-white"
+                            : "bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
+                        }`}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Trading fees */}
@@ -1640,6 +1726,9 @@ export function BacktestingTab() {
           <h3 className="text-xs font-medium text-[var(--color-text-muted)] uppercase tracking-wide">
             Tasks {tasks && tasks.length > 0 && `(${tasks.length})`}
           </h3>
+          <p className="text-[10px] text-[var(--color-text-muted)] leading-snug">
+            Compare timeframes: run → pin → change strategy timeframe or TT/RSI settings → run again.
+          </p>
 
           {tasksLoading && (
             <div className="flex items-center gap-2 py-4 text-xs text-[var(--color-text-muted)]">
@@ -1707,18 +1796,30 @@ export function BacktestingTab() {
                   </div>
 
                   {/* Row 2: Details line */}
-                  {(taskInfo.tradingPair || taskInfo.signalInterval || taskInfo.simulationResolution || taskInfo.startTime > 0) && (
-                    <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[var(--color-text-muted)]">
+                  {(taskInfo.tradingPair || taskInfo.strategyTimeframe || taskInfo.ttSignalMode || taskInfo.startTime > 0) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--color-text-muted)]">
                       {taskInfo.tradingPair && (
                         <span className="font-medium">{taskInfo.tradingPair}</span>
                       )}
-                      {taskInfo.signalInterval && (
+                      {taskInfo.strategyTimeframe && (
                         <>
                           <span>&middot;</span>
-                          <span>RSI {taskInfo.signalInterval}</span>
+                          <span>TF {taskInfo.strategyTimeframe}</span>
                         </>
                       )}
-                      {taskInfo.simulationResolution && (
+                      {taskInfo.ttSignalMode && (
+                        <>
+                          <span>&middot;</span>
+                          <span>TT {taskInfo.ttSignalMode}</span>
+                        </>
+                      )}
+                      {taskInfo.ttRequireRsi && (
+                        <>
+                          <span>&middot;</span>
+                          <span>RSI gate</span>
+                        </>
+                      )}
+                      {taskInfo.simulationResolution && taskInfo.simulationResolution !== "1m" && (
                         <>
                           <span>&middot;</span>
                           <span>sim {taskInfo.simulationResolution}</span>
@@ -1834,7 +1935,7 @@ export function BacktestingTab() {
             ) : (
               <div className="flex flex-col items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] py-16 text-[var(--color-text-muted)]">
                 <FlaskConical className="h-8 w-8 mb-3 opacity-30" />
-                <p className="text-sm">Backtest completed but no results data returned</p>
+                <p className="text-sm">Result payload failed to load (may be too large). Try re-running the backtest.</p>
               </div>
             )
           ) : selectedTaskLoading ? (
@@ -1932,6 +2033,9 @@ interface BacktestData {
   pnlTimeseries: PnlTimeseriesPoint[];
   positionHeldTimeseries: PositionHeldPoint[];
   executors: ExecutorData[];
+  chartDownsampled: boolean;
+  chartRowCount: number;
+  originalRowCount: number;
   raw: Record<string, unknown>;
 }
 
@@ -2159,6 +2263,9 @@ function extractResults(taskResults: Record<string, unknown>): BacktestData | nu
     pnlTimeseries,
     positionHeldTimeseries,
     executors,
+    chartDownsampled: raw.chart_downsampled === true,
+    chartRowCount: num(raw, "chart_row_count"),
+    originalRowCount: num(raw, "original_row_count"),
     raw: taskResults,
   };
 }
@@ -2468,6 +2575,13 @@ function BacktestResults({
         <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           Target Trend is enabled but this result has no TT columns. Restart hummingbot-api with the
           updated controller and re-run the backtest.
+        </div>
+      )}
+
+      {data.chartDownsampled && (
+        <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-xs text-[var(--color-text-muted)]">
+          Chart downsampled for performance ({data.chartRowCount.toLocaleString()} of{" "}
+          {data.originalRowCount.toLocaleString()} bars shown). Metrics use the full simulation.
         </div>
       )}
 

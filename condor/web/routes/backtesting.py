@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any, Literal
 
 from condor.web.hummingbot_client_helpers import (
     http_error_from_client,
+    strip_deprecated_controller_fields,
     with_hummingbot_client_retry,
 )
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from config_manager import get_config_manager
 from condor.backtest_analysis import analyze_backtest, resolve_analysis_model
+from condor.backtest_intervals import validate_backtest_intervals
 from condor.backtest_store import get_backtest_store
 from condor.web.auth import get_current_user
 from condor.web.models import WebUser
@@ -66,6 +70,26 @@ class AnalyzeBacktestRequest(BaseModel):
     force: bool = False
 
 
+def validate_backtest_window(start_time: int, end_time: int) -> None:
+    """Reject date ranges that cannot return candle data."""
+    if start_time >= end_time:
+        raise HTTPException(
+            status_code=400,
+            detail="Backtest start date must be before the end date.",
+        )
+    now = int(time.time())
+    if start_time > now:
+        raise HTTPException(
+            status_code=400,
+            detail="Backtest start date is in the future. Choose a range in the past.",
+        )
+    if end_time > now + 300:
+        raise HTTPException(
+            status_code=400,
+            detail="Backtest end date is in the future. Set the end date to today or earlier.",
+        )
+
+
 def resolve_trade_cost(
     trade_cost: float,
     maker_fee: float | None,
@@ -90,6 +114,7 @@ def _merge_backtest_config(
     merged = {**saved_config, **(overrides or {})}
     # Strip simulation-only keys from the controller config passed to hummingbot.
     merged.pop("backtesting_resolution", None)
+    merged = strip_deprecated_controller_fields(merged)
     resolution = backtesting_resolution or "1m"
     return _coerce_numeric_values(merged), resolution
 
@@ -113,6 +138,36 @@ async def _get_controller_config_with_retry(
     return config
 
 
+def _persist_completed_task(store, server_name: str, task: dict[str, Any]) -> None:
+    """Save a completed backtest task to local storage."""
+    if task.get("status") != "completed":
+        return
+    task_id = task.get("task_id")
+    if not task_id or not task.get("result"):
+        return
+    store.save_result(server_name, task_id, task)
+
+
+async def _poll_and_persist_backtest(cm, store, server_name: str, task_id: str) -> None:
+    """Background poll until task completes, then persist result locally."""
+    for _ in range(300):
+        await asyncio.sleep(2)
+        try:
+            client = await cm.get_client(server_name)
+            task = await client.backtesting.get_task(task_id)
+            if not isinstance(task, dict):
+                continue
+            status = task.get("status")
+            if status == "completed":
+                task.setdefault("task_id", task_id)
+                _persist_completed_task(store, server_name, task)
+                return
+            if status in ("failed", "cancelled"):
+                return
+        except Exception:
+            logger.debug("Backtest persist poll failed for %s", task_id, exc_info=True)
+
+
 async def _load_backtest_task(cm, store, server_name: str, task_id: str) -> dict:
     """Load a backtest task from hummingbot-api or local store."""
     task: dict[str, Any] | None = None
@@ -130,12 +185,12 @@ async def _load_backtest_task(cm, store, server_name: str, task_id: str) -> dict
             if saved.get("analysis"):
                 task["analysis"] = saved["analysis"]
             if task.get("status") == "completed":
-                store.save_result(server_name, task_id, task)
+                _persist_completed_task(store, server_name, task)
                 task["saved"] = True
         else:
             task = {**saved, "saved": True}
     elif isinstance(task, dict) and task.get("status") == "completed":
-        store.save_result(server_name, task_id, task)
+        _persist_completed_task(store, server_name, task)
         task["saved"] = True
 
     if not task:
@@ -148,11 +203,14 @@ async def _load_backtest_task(cm, store, server_name: str, task_id: str) -> dict
 async def submit_backtest_task(
     name: str,
     body: SubmitBacktestRequest,
+    background_tasks: BackgroundTasks,
     user: WebUser = Depends(get_current_user),
 ):
     cm = get_config_manager()
     if not cm.has_server_access(user.id, name):
         raise HTTPException(status_code=403, detail="No access")
+
+    validate_backtest_window(body.start_time, body.end_time)
 
     client = await cm.get_client(name)
 
@@ -168,6 +226,16 @@ async def submit_backtest_task(
         body.config_overrides,
         body.backtesting_resolution,
     )
+
+    interval_error = validate_backtest_intervals(
+        body.start_time,
+        body.end_time,
+        str(merged_config.get("interval", "15m")),
+        resolution,
+        merged_config.get("tt_enabled", True),
+    )
+    if interval_error:
+        raise HTTPException(status_code=400, detail=interval_error)
 
     resolved_trade_cost = resolve_trade_cost(
         body.trade_cost,
@@ -195,6 +263,16 @@ async def submit_backtest_task(
             "entry_fee_type": body.entry_fee_type,
             "exit_fee_type": body.exit_fee_type,
         }
+        task_id = result.get("task_id")
+        if task_id:
+            store = get_backtest_store()
+            background_tasks.add_task(
+                _poll_and_persist_backtest,
+                cm,
+                store,
+                name,
+                task_id,
+            )
     return result
 
 
@@ -232,10 +310,12 @@ async def list_backtest_tasks(
                 "saved": True,
             })
 
-    # Mark live completed tasks as saved if they are
+    # Persist and mark live completed tasks
     if isinstance(live_tasks, list):
         for task in live_tasks:
             tid = task.get("task_id", "")
+            if task.get("status") == "completed" and task.get("result"):
+                _persist_completed_task(store, name, task)
             if store.get_result(tid):
                 task["saved"] = True
 
