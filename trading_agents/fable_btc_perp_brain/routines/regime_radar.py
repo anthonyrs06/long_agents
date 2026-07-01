@@ -72,15 +72,22 @@ async def run(config: Config, context: ContextTypes.DEFAULT_TYPE) -> str:
     if not client:
         return "No server available"
 
+    # hummingbot-api keys candle feeds by (connector, pair, interval) and the
+    # CREATING request's max_records permanently caps the feed buffer. The
+    # target_trend core routine shares these 15m/1h feeds and needs ~650 bars
+    # for its ATR(200)+SMA(200) warmup, so request the larger capacity here
+    # and slice back down — regime math stays on its original window.
+    FEED_CAPACITY = 650
+
     async def fetch(interval: str, max_records: int) -> list[dict]:
         try:
             resp = await client.market_data.get_candles(
                 connector_name=config.connector_name,
                 trading_pair=config.trading_pair,
                 interval=interval,
-                max_records=max_records,
+                max_records=FEED_CAPACITY,
             )
-            return _normalize_candles(resp)
+            return _normalize_candles(resp)[-max_records:]
         except Exception:
             return []
 
