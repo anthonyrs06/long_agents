@@ -15,6 +15,7 @@ export interface Decision {
   action: string;
   reasoning: string;
   riskNote: string;
+  isError: boolean;
 }
 
 export interface TickEntry {
@@ -148,9 +149,16 @@ function parseDecisions(text: string): Decision[] {
 
     const m = line.match(/^- \*\*#(\d+)\*\* \((\d{2}:\d{2})\)\s+(.+)/);
     if (m) {
-      const tick = parseInt(m[1]);
+      let tick = parseInt(m[1]);
       const time = m[2];
       let rest = m[3];
+
+      // Older journals have #0 entries where the agent omitted the tick
+      // param; recover it from a "Tick N:" text prefix when present.
+      if (tick === 0) {
+        const textTick = rest.match(/^tick\s*#?\s*(\d+)\s*:/i);
+        if (textTick) tick = parseInt(textTick[1]);
+      }
 
       let riskNote = "";
       const riskMatch = rest.match(/\[([^\]]+)\]\s*$/);
@@ -167,7 +175,7 @@ function parseDecisions(text: string): Decision[] {
         reasoning = rest.slice(dashIdx + 4);
       }
 
-      results.push({ tick, time, action, reasoning, riskNote });
+      results.push({ tick, time, action, reasoning, riskNote, isError: false });
       continue;
     }
 
@@ -180,6 +188,7 @@ function parseDecisions(text: string): Decision[] {
         action: "ERROR: " + errMatch[2],
         reasoning: "",
         riskNote: "",
+        isError: true,
       });
     }
   }

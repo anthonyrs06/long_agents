@@ -11,6 +11,21 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+# Removed from rsi_v1 after Target Trend Pine v5 rewrite (fixed internal ATR).
+DEPRECATED_RSI_V1_TT_KEYS = frozenset({
+    "tt_target_multiplier",
+    "tt_atr_length",
+    "tt_atr_smooth",
+    "tt_atr_scale",
+})
+
+
+def strip_deprecated_controller_fields(config: dict[str, Any]) -> dict[str, Any]:
+    """Drop legacy TT ATR keys that pydantic rejects on current rsi_v1."""
+    if not config:
+        return config
+    return {k: v for k, v in config.items() if k not in DEPRECATED_RSI_V1_TT_KEYS}
+
 
 def http_error_from_client(exc: Exception) -> HTTPException:
     if isinstance(exc, aiohttp.ClientResponseError):

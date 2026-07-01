@@ -72,6 +72,9 @@ export function GridChart({
   const overlaysRef = useRef<ExecutorOverlay[]>([]);
   const lastZoomedIdRef = useRef<string | null>(null);
   const [chartReady, setChartReady] = useState(false);
+  // Surface candle-load problems instead of rendering a silent blank chart.
+  const [loadState, setLoadState] = useState<"loading" | "ok" | "empty" | "error">("loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Price line refs
   const startLineRef = useRef<import("lightweight-charts").IPriceLine | null>(null);
@@ -82,18 +85,23 @@ export function GridChart({
   const overlaySeriesRef = useRef<import("lightweight-charts").ISeriesApi<"Line">[]>([]);
   const overlayPriceLinesRef = useRef<import("lightweight-charts").IPriceLine[]>([]);
   const positionLinesRef = useRef<import("lightweight-charts").IPriceLine[]>([]);
+  // Target Trend overlay (band lines + flip markers)
+  const ttSeriesRef = useRef<import("lightweight-charts").ISeriesApi<"Line">[]>([]);
+  const ttMarkersRef = useRef<import("lightweight-charts").ISeriesMarkersPluginApi<import("lightweight-charts").Time> | null>(null);
+  const [showTargetTrend, setShowTargetTrend] = useState(true);
 
   // ── Candle data from the singleton store (WS live + cached) ──
   const { candles, mergeCandles, setDuration } = useCandleStore(server, connector, pair, interval);
 
   // ── REST backfill on pair/interval/lookback change ──
-  const backfillKeyRef = useRef("");
+  // NOTE: no ref-based dedupe guard here — under React StrictMode the effect
+  // mounts → cleans up → re-mounts. A ref guard mutated on the first pass makes
+  // the second (surviving) pass short-circuit before fetching, leaving the
+  // chart stuck on "loading" forever. The deps array already gates re-runs.
   useEffect(() => {
-    const backfillKey = `${server}:${connector}:${pair}:${interval}:${lookbackSeconds}`;
-    if (backfillKey === backfillKeyRef.current) return;
-    backfillKeyRef.current = backfillKey;
-
     setDuration(lookbackSeconds);
+    setLoadState("loading");
+    setLoadError(null);
 
     let cancelled = false;
     const startTime = Math.floor(Date.now() / 1000) - lookbackSeconds;
@@ -103,11 +111,21 @@ export function GridChart({
       api
         .getCandles(server, connector, pair, interval, 5000, startTime)
         .then((fetched) => {
-          if (!cancelled && fetched?.length) mergeCandles(fetched);
+          if (cancelled) return;
+          if (fetched?.length) {
+            mergeCandles(fetched);
+            setLoadState("ok");
+          } else {
+            setLoadState("empty");
+          }
         })
-        .catch(() => {
-          if (!cancelled && attempt < 2) {
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          if (attempt < 2) {
             setTimeout(() => fetchWithRetry(attempt + 1), 2000 * (attempt + 1));
+          } else {
+            setLoadError(err instanceof Error ? err.message : String(err));
+            setLoadState("error");
           }
         });
     };
@@ -381,6 +399,71 @@ export function GridChart({
       initializedRef.current = true;
     }
   }, [candles, chartReady]);
+
+  // ── Target Trend overlay (Big Beluga band channel + flip markers) ──
+  // Server-computed from the same indicator the agents reason on, so the chart
+  // never drifts from agent behaviour. The channel needs ~400 warm-up bars, so
+  // the backend fetches its own history regardless of the chart's lookback.
+  useEffect(() => {
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    const mod = chartModuleRef.current;
+    if (!chartReady || !chart || !mod || !series) return;
+
+    const clear = () => {
+      for (const s of ttSeriesRef.current) {
+        try { chart.removeSeries(s); } catch { /* ok */ }
+      }
+      ttSeriesRef.current = [];
+      if (ttMarkersRef.current) {
+        try { ttMarkersRef.current.setMarkers([]); } catch { /* ok */ }
+        ttMarkersRef.current = null;
+      }
+    };
+    clear();
+
+    if (!showTargetTrend) return;
+
+    let cancelled = false;
+    type TS = import("lightweight-charts").UTCTimestamp;
+    const colors = getChartColors();
+
+    api
+      .getTargetTrend(server, connector, pair, interval)
+      .then((tt) => {
+        if (cancelled || !chartRef.current || !chartModuleRef.current || !seriesRef.current) return;
+        if (!tt.points.length) return;
+
+        const upper = tt.points.map((p) => ({ time: Math.floor(p.time) as TS, value: p.sma_high }));
+        const lower = tt.points.map((p) => ({ time: Math.floor(p.time) as TS, value: p.sma_low }));
+
+        const upSeries = chart.addSeries(mod.LineSeries, {
+          color: colors.down, lineWidth: 2,
+          priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+        });
+        upSeries.setData(upper);
+        const loSeries = chart.addSeries(mod.LineSeries, {
+          color: colors.up, lineWidth: 2,
+          priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+        });
+        loSeries.setData(lower);
+        ttSeriesRef.current = [upSeries, loSeries];
+
+        const markers = tt.signals.map((s) => ({
+          time: Math.floor(s.time) as TS,
+          position: (s.type === "buy" ? "belowBar" : "aboveBar") as "belowBar" | "aboveBar",
+          color: s.type === "buy" ? colors.up : colors.down,
+          shape: (s.type === "buy" ? "arrowUp" : "arrowDown") as "arrowUp" | "arrowDown",
+          text: s.type === "buy" ? "BUY" : "SELL",
+        }));
+        if (markers.length) {
+          ttMarkersRef.current = mod.createSeriesMarkers(seriesRef.current, markers);
+        }
+      })
+      .catch(() => { /* overlay is best-effort; never block the chart */ });
+
+    return () => { cancelled = true; clear(); };
+  }, [chartReady, server, connector, pair, interval, showTargetTrend]);
 
   // ── Real-time last candle update via candle store listener ──
   useEffect(() => {
@@ -780,6 +863,43 @@ export function GridChart({
           style={{ cursor: activePickField ? "crosshair" : "default" }}
           onClick={handleClick}
         />
+        {/* Target Trend overlay toggle */}
+        <button
+          type="button"
+          onClick={() => setShowTargetTrend((v) => !v)}
+          title="Toggle Target Trend (Big Beluga) overlay"
+          className={`absolute left-2 top-2 z-30 rounded-md border px-2 py-1 text-xs font-medium backdrop-blur transition-colors ${
+            showTargetTrend
+              ? "border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]"
+              : "border-[var(--color-border)] bg-[var(--color-surface)]/80 text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+          }`}
+        >
+          Target Trend
+        </button>
+        {/* Candle-load status overlay — only when there's nothing to draw */}
+        {candles.length === 0 && loadState !== "ok" && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-4">
+            <div className="pointer-events-auto max-w-md rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/90 px-4 py-3 text-center backdrop-blur">
+              {loadState === "loading" && (
+                <p className="text-xs text-[var(--color-text-muted)]">Loading candles…</p>
+              )}
+              {loadState === "empty" && (
+                <>
+                  <p className="text-sm text-[var(--color-text)]">No candle data for {connector} · {pair} ({interval}).</p>
+                  <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+                    The exchange returned no candles for this market/interval. Try a different pair, interval, or connector.
+                  </p>
+                </>
+              )}
+              {loadState === "error" && (
+                <>
+                  <p className="text-sm text-[var(--color-down)]">Couldn’t load candles for {connector} · {pair}.</p>
+                  <p className="mt-1 break-words text-xs text-[var(--color-text-muted)]">{loadError}</p>
+                </>
+              )}
+            </div>
+          </div>
+        )}
         {/* Executor tooltip overlay */}
         <div
           ref={tooltipRef}

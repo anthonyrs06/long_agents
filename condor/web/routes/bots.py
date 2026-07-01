@@ -10,7 +10,10 @@ from config_manager import get_config_manager
 from condor.web.auth import get_current_user
 import yaml
 
-from condor.web.hummingbot_client_helpers import with_hummingbot_client_retry
+from condor.web.hummingbot_client_helpers import (
+    strip_deprecated_controller_fields,
+    with_hummingbot_client_retry,
+)
 from condor.web.models import (
     AvailableControllersResponse,
     BotDetailResponse,
@@ -463,6 +466,8 @@ async def update_controller_config(
             merged = {**existing, **body}
 
         merged["id"] = config_id  # ensure id stays consistent
+
+        merged = strip_deprecated_controller_fields(merged)
 
         result = await client.controllers.create_or_update_controller_config(
             config_id, merged

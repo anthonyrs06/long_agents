@@ -18,10 +18,18 @@ from condor.web.models import (
     MarketPriceResponse,
     OrderBookLevel,
     OrderBookResponse,
+    TargetTrendPoint,
+    TargetTrendResponse,
+    TargetTrendSignal,
     TradingRuleItem,
     TradingRulesResponse,
     WebUser,
 )
+
+# Simple TTL cache for the computed Target Trend series
+_tt_cache: dict[tuple, tuple[float, TargetTrendResponse]] = {}
+_TT_CACHE_TTL = 10.0  # seconds
+_TT_FETCH_RECORDS = 650  # TT_MIN_BARS (400) + RMA convergence margin
 
 router = APIRouter(tags=["market"])
 
@@ -245,3 +253,103 @@ async def get_candles(
             )
     _candle_cache[cache_key] = (now, candles)
     return candles
+
+
+def _tt_norm_candles(raw) -> list[dict]:
+    """Normalize raw candle payloads to {ts(seconds), h, l, c}, oldest first."""
+    if isinstance(raw, dict):
+        raw = raw.get("data") or raw.get("candles") or raw.get("result") or []
+    out: list[dict] = []
+    for c in raw or []:
+        try:
+            if isinstance(c, dict):
+                ts = c.get("timestamp", c.get("t", c.get("time", 0)))
+                h, l, cl = c.get("high", c.get("h")), c.get("low", c.get("l")), c.get("close", c.get("c"))
+            elif isinstance(c, (list, tuple)) and len(c) >= 6:
+                ts, h, l, cl = c[0], c[2], c[3], c[4]
+            else:
+                continue
+            ts = float(ts)
+            if ts > 1e12:  # milliseconds -> seconds
+                ts /= 1000.0
+            out.append({"ts": ts, "h": float(h), "l": float(l), "c": float(cl)})
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: x["ts"])
+    return out
+
+
+@router.get("/servers/{name}/market/target-trend", response_model=TargetTrendResponse)
+async def get_target_trend(
+    name: str,
+    connector: str = Query(...),
+    trading_pair: str = Query(...),
+    interval: str = Query(default="5m"),
+    length: int = Query(default=10, ge=1, le=200),
+    user: WebUser = Depends(get_current_user),
+):
+    """Target Trend (Big Beluga) channel + flip signals for chart overlay.
+
+    Reuses the same pure-python indicator the trading agents reason on, so the
+    chart never drifts from agent behaviour. Returns only post-warm-up bars
+    (the channel needs ~400 confirmed bars before it has a value).
+    """
+    cm = get_config_manager()
+    if not cm.has_server_access(user.id, name):
+        raise HTTPException(status_code=403, detail="No access")
+
+    cache_key = (name, connector, trading_pair, interval, length)
+    now = time.monotonic()
+    cached = _tt_cache.get(cache_key)
+    if cached and (now - cached[0]) < _TT_CACHE_TTL:
+        return cached[1]
+
+    from condor.trading_agent.indicators import TT_MIN_BARS, target_trend_series
+
+    client = await cm.get_client(name)
+    try:
+        raw = await client.market_data.get_candles(
+            connector, trading_pair, interval, _TT_FETCH_RECORDS
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    candles = _tt_norm_candles(raw)
+    empty = TargetTrendResponse(
+        connector=connector, trading_pair=trading_pair,
+        interval=interval, length=length, points=[], signals=[],
+    )
+    if len(candles) < TT_MIN_BARS:
+        _tt_cache[cache_key] = (now, empty)
+        return empty
+
+    series = target_trend_series(
+        [c["h"] for c in candles],
+        [c["l"] for c in candles],
+        [c["c"] for c in candles],
+        length=length,
+    )
+    if series is None:
+        _tt_cache[cache_key] = (now, empty)
+        return empty
+
+    points: list[TargetTrendPoint] = []
+    for i, c in enumerate(candles):
+        hi, lo = series["sma_high"][i], series["sma_low"][i]
+        if hi is None or lo is None:
+            continue  # warm-up bar — no channel yet
+        points.append(
+            TargetTrendPoint(time=c["ts"], sma_high=hi, sma_low=lo, trend=series["trend"][i])
+        )
+
+    signals = [
+        TargetTrendSignal(time=candles[s["index"]]["ts"], price=s["price"], type=s["type"])
+        for s in series["signals"]
+    ]
+
+    resp = TargetTrendResponse(
+        connector=connector, trading_pair=trading_pair,
+        interval=interval, length=length, points=points, signals=signals,
+    )
+    _tt_cache[cache_key] = (now, resp)
+    return resp

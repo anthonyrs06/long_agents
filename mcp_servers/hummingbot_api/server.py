@@ -20,7 +20,7 @@ from mcp_servers.hummingbot_api.formatters import (
     format_portfolio_as_table,
 )
 from mcp_servers.hummingbot_api.hummingbot_client import hummingbot_client
-from mcp_servers.hummingbot_api.middleware import GATEWAY_LOG_HINT, handle_errors
+from mcp_servers.hummingbot_api.middleware import GATEWAY_LOG_HINT, dry_run_guard, handle_errors
 from mcp_servers.hummingbot_api.schemas import (
     GatewayCLMMRequest,
     GatewayConfigRequest,
@@ -94,6 +94,9 @@ async def setup_connector(
         account: Account name to add credentials to. If not provided, prompts for account selection.
         confirm_override: Explicit confirmation to override existing connector. Required when connector already exists.
     """
+    blocked = dry_run_guard("setup_connector", action)
+    if blocked:
+        return blocked
     request = SetupConnectorRequest(
         action=action, connector=connector, credentials=credentials,
         account=account, confirm_override=confirm_override,
@@ -268,6 +271,9 @@ async def set_account_position_mode_and_leverage(
         position_mode: Position mode ('HEDGE' or 'ONE-WAY')
         leverage: Leverage to set (optional, required for HEDGE mode)
     """
+    blocked = dry_run_guard("set_account_position_mode_and_leverage")
+    if blocked:
+        return blocked
     client = await hummingbot_client.get_client()
     results = await trading_tools.set_position_mode_and_leverage(
         client=client,
@@ -524,6 +530,9 @@ async def manage_controllers(
         confirm_override: Required True if overwriting existing items.
         include_code: If True, include full controller source code in describe output. Default False.
     """
+    blocked = dry_run_guard("manage_controllers", action)
+    if blocked:
+        return blocked
     client = await hummingbot_client.get_client()
     result = await controllers_tools.manage_controllers(
         client=client,
@@ -591,6 +600,9 @@ async def manage_bots(
         config_data: New configuration data (required for update_config). Must include 'controller_type' and 'controller_name'.
         confirm_override: Required True if overwriting existing config in a running bot (update_config only).
     """
+    blocked = dry_run_guard("manage_bots", action)
+    if blocked:
+        return blocked
     client = await hummingbot_client.get_client()
 
     if action == "deploy":
@@ -744,6 +756,9 @@ async def manage_executors(
         controller_id: Controller ID that owns the executor. Used for create, positions_summary, clear_position, and performance_report.
         controller_ids: Filter by controller IDs (for search).
     """
+    blocked = dry_run_guard("manage_executors", action)
+    if blocked:
+        return blocked
     # Create and validate request using Pydantic model
     request = ManageExecutorsRequest(
         action=action,
@@ -986,6 +1001,7 @@ def _apply_cli_args():
     parser.add_argument("--username")
     parser.add_argument("--password")
     parser.add_argument("--server-name")
+    parser.add_argument("--execution-mode")
     args, _ = parser.parse_known_args()
 
     if args.url:
@@ -996,6 +1012,10 @@ def _apply_cli_args():
         settings.api_password = args.password
     if args.server_name:
         settings.server_name = args.server_name
+    if args.execution_mode:
+        settings.execution_mode = args.execution_mode
+        if args.execution_mode == "dry_run":
+            logger.info("execution_mode=dry_run — mutating exchange calls blocked at transport")
 
 
 async def _run():

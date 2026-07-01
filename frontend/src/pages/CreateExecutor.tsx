@@ -38,8 +38,8 @@ import {
 // ── Grid state management (reuse from CreateGridExecutor) ──
 
 const GRID_DEFAULTS: GridState = {
-  connector: "binance_perpetual",
-  pair: "BTC-USDT",
+  connector: "hyperliquid_perpetual",
+  pair: "BTC-USD",
   interval: "5m",
   lookbackSeconds: 3 * 86400,
   side: 1,

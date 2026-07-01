@@ -200,13 +200,13 @@ export function SessionActivity({ journal }: { journal: ParsedJournal }) {
       {decisions.map((d, i) => (
         <div key={i} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
           <div className="flex items-start gap-3">
-            {d.tick > 0 ? (
-              <span className="mt-0.5 shrink-0 rounded-md bg-[var(--color-surface-hover)] px-2 py-0.5 font-mono text-xs font-bold text-[var(--color-text-muted)]">
-                #{d.tick}
-              </span>
-            ) : (
+            {d.isError ? (
               <span className="mt-0.5 shrink-0 rounded-md bg-red-500/10 px-2 py-0.5 font-mono text-xs font-bold text-red-400">
                 ERR
+              </span>
+            ) : (
+              <span className="mt-0.5 shrink-0 rounded-md bg-[var(--color-surface-hover)] px-2 py-0.5 font-mono text-xs font-bold text-[var(--color-text-muted)]">
+                {d.tick > 0 ? `#${d.tick}` : "—"}
               </span>
             )}
             <div className="min-w-0 flex-1">

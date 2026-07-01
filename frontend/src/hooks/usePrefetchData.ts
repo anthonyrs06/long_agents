@@ -5,8 +5,8 @@ import { useServer } from "@/hooks/useServer";
 import { api } from "@/lib/api";
 
 const GRID_STORAGE_KEY = "condor_grid_defaults";
-const DEFAULT_CONNECTOR = "binance_perpetual";
-const DEFAULT_PAIR = "BTC-USDT";
+const DEFAULT_CONNECTOR = "hyperliquid_perpetual";
+const DEFAULT_PAIR = "BTC-USD";
 const DEFAULT_INTERVAL = "5m";
 const DEFAULT_LOOKBACK = 3 * 86400; // 3 days
 

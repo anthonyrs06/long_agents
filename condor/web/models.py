@@ -176,6 +176,32 @@ class CandleData(BaseModel):
     volume: float
 
 
+class TargetTrendPoint(BaseModel):
+    """One bar of the Target Trend channel (timestamps in epoch seconds)."""
+
+    time: float
+    sma_high: float
+    sma_low: float
+    trend: int  # 1 bullish / -1 bearish / 0 no regime yet
+
+
+class TargetTrendSignal(BaseModel):
+    """A discrete Target Trend flip (BUY/SELL) for chart markers."""
+
+    time: float
+    price: float
+    type: str  # "buy" | "sell"
+
+
+class TargetTrendResponse(BaseModel):
+    connector: str
+    trading_pair: str
+    interval: str
+    length: int
+    points: list[TargetTrendPoint]
+    signals: list[TargetTrendSignal]
+
+
 class MarketPriceResponse(BaseModel):
     connector: str
     trading_pair: str

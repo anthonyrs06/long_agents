@@ -194,6 +194,28 @@ export interface CandleData {
   volume: number;
 }
 
+export interface TargetTrendPoint {
+  time: number; // epoch seconds
+  sma_high: number;
+  sma_low: number;
+  trend: number; // 1 bullish / -1 bearish / 0 no regime
+}
+
+export interface TargetTrendSignal {
+  time: number; // epoch seconds
+  price: number;
+  type: "buy" | "sell";
+}
+
+export interface TargetTrendResponse {
+  connector: string;
+  trading_pair: string;
+  interval: string;
+  length: number;
+  points: TargetTrendPoint[];
+  signals: TargetTrendSignal[];
+}
+
 export interface MarketPrice {
   connector: string;
   trading_pair: string;
@@ -813,6 +835,18 @@ export const api = {
     return apiFetch<CandleData[]>(url);
   },
 
+  getTargetTrend: (
+    server: string,
+    connector: string,
+    pair: string,
+    interval = "5m",
+    length = 10,
+  ) =>
+    apiFetch<TargetTrendResponse>(
+      `/api/v1/servers/${server}/market/target-trend?connector=${connector}` +
+        `&trading_pair=${pair}&interval=${interval}&length=${length}`,
+    ),
+
   // ── Agents ──
 
   getAgents: () => apiFetch<AgentSummary[]>("/api/v1/agents"),
@@ -857,10 +891,18 @@ export const api = {
       method: "DELETE",
     }),
 
-  startAgent: (slug: string, config: Record<string, unknown> = {}, trading_context = "") =>
+  startAgent: (
+    slug: string,
+    config: Record<string, unknown> = {},
+    trading_context = "",
+    confirm_live = false,
+  ) =>
     apiFetch<{ started: boolean; agent_id: string }>(
       `/api/v1/agents/${slug}/start`,
-      { method: "POST", body: JSON.stringify({ config, trading_context }) },
+      {
+        method: "POST",
+        body: JSON.stringify({ config, trading_context, confirm_live }),
+      },
     ),
 
   stopAgent: (slug: string) =>
