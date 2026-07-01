@@ -1,7 +1,8 @@
-import { ChevronDown, ChevronRight, Clock, Square } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Clock, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 import { type RoutineInstance } from "@/lib/api";
+import { formatInterval } from "@/lib/routineUtils";
 
 interface RoutineInstancesProps {
   instances: RoutineInstance[];
@@ -62,9 +63,11 @@ function InstanceCard({
             className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
               inst.status === "running" || inst.status === "scheduled"
                 ? "bg-emerald-500/10 text-emerald-400"
-                : inst.status === "completed"
-                  ? "bg-blue-500/10 text-blue-400"
-                  : "bg-[var(--color-surface-hover)] text-[var(--color-text-muted)]"
+                : inst.status === "failed"
+                  ? "bg-red-500/10 text-red-400"
+                  : inst.status === "completed"
+                    ? "bg-blue-500/10 text-blue-400"
+                    : "bg-[var(--color-surface-hover)] text-[var(--color-text-muted)]"
             }`}
           >
             {inst.status}
@@ -72,7 +75,7 @@ function InstanceCard({
           {inst.schedule?.type === "interval" && (
             <span className="flex items-center gap-1 text-[10px] text-[var(--color-text-muted)]">
               <Clock className="h-3 w-3" />
-              every {inst.schedule.interval_sec as number}s
+              every {formatInterval(inst.schedule.interval_sec as number)}
             </span>
           )}
           <span className="text-[10px] text-[var(--color-text-muted)]">
@@ -101,10 +104,20 @@ function InstanceCard({
             className="rounded p-1 text-[var(--color-red)] hover:bg-[var(--color-red)]/10"
             title="Stop"
           >
-            <Square className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
+      {inst.error && (
+        <div className="border-t border-[var(--color-red)]/20 px-3 py-2">
+          <div className="flex items-start gap-1.5">
+            <AlertTriangle className="h-3 w-3 text-[var(--color-red)] shrink-0 mt-0.5" />
+            <pre className="text-[10px] text-[var(--color-red)]/80 whitespace-pre-wrap break-words font-mono leading-relaxed">
+              {inst.error}
+            </pre>
+          </div>
+        </div>
+      )}
       {showConfig && configEntries.length > 0 && (
         <div className="border-t border-[var(--color-border)]/50 px-3 py-2">
           <div className="grid grid-cols-2 gap-x-4 gap-y-1">

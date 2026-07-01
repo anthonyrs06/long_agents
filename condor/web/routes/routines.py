@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from condor import routine_hooks
 from condor.reports import list_reports
 from condor.routine_store import get_routine_store
 from condor.web.auth import get_current_user
@@ -42,6 +45,16 @@ class ScheduleRequestV2(BaseModel):
     interval_sec: int = 300
 
 
+class HookTelegram(BaseModel):
+    enabled: bool = False
+    chat_ids: list[str] = []
+
+
+class HooksRequest(BaseModel):
+    telegram: HookTelegram = HookTelegram()
+    trigger: str = "success"
+
+
 # ── Routes ──
 
 
@@ -70,7 +83,9 @@ async def get_instance(instance_id: str, user: WebUser = Depends(get_current_use
 
 
 @router.get("/instances/{instance_id}/image")
-async def get_instance_image(instance_id: str, user: WebUser = Depends(get_current_user)):
+async def get_instance_image(
+    instance_id: str, user: WebUser = Depends(get_current_user)
+):
     """Serve the chart PNG for an instance result."""
     store = get_routine_store()
     result = store.get_result(instance_id)
@@ -170,6 +185,23 @@ async def stop_instance(instance_id: str, user: WebUser = Depends(get_current_us
     return {"stopped": True}
 
 
+@router.get("/{routine_name:path}/hooks")
+async def get_hooks(routine_name: str, user: WebUser = Depends(get_current_user)):
+    """Get the post-execution hook config for a routine."""
+    cfg = routine_hooks.load_hooks(routine_name)
+    return cfg if cfg is not None else routine_hooks._default_config()
+
+
+@router.put("/{routine_name:path}/hooks")
+async def put_hooks(
+    routine_name: str,
+    body: HooksRequest,
+    user: WebUser = Depends(get_current_user),
+):
+    """Save the post-execution hook config for a routine."""
+    return routine_hooks.save_hooks(routine_name, body.model_dump())
+
+
 @router.get("/options/{source}")
 async def get_field_options(
     source: str,
@@ -180,6 +212,7 @@ async def get_field_options(
     if source == "controller_configs":
         try:
             from config_manager import get_config_manager
+
             cm = get_config_manager()
             client = await cm.get_client(server)
             if not client:
@@ -191,6 +224,29 @@ async def get_field_options(
             log.warning(f"Failed to fetch controller configs: {e}")
             return {"options": []}
     return {"options": []}
+
+
+@router.get("/{routine_name:path}/source")
+async def get_routine_source(
+    routine_name: str,
+    user: WebUser = Depends(get_current_user),
+):
+    """Return the source code of a routine."""
+    store = get_routine_store()
+    all_routines = store._discover_all()
+    routine = all_routines.get(routine_name)
+    if not routine:
+        raise HTTPException(404, "Routine not found")
+    try:
+        source_file = inspect.getfile(routine.run_fn)
+        source_path = Path(source_file).resolve()
+        routines_dir = Path("routines").resolve()
+        if not str(source_path).startswith(str(routines_dir)):
+            raise HTTPException(403, "Source not available")
+        source = source_path.read_text()
+        return {"filename": source_path.name, "source": source}
+    except (TypeError, OSError) as e:
+        raise HTTPException(404, f"Source not available: {e}")
 
 
 @router.get("/{routine_name:path}/reports")
