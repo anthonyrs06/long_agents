@@ -44,9 +44,9 @@ def _headers(auth: str) -> dict:
 def _build_config(args, interval: str) -> dict:
     tp_price = args.take_profit_roi / args.leverage
     sl_price = None if args.stop_loss_roi is None else args.stop_loss_roi / args.leverage
-    return {
+    cfg = {
         "id": "",
-        "controller_name": "target_trend_v1",
+        "controller_name": args.controller_name,
         "controller_type": "directional_trading",
         "connector_name": args.connector,
         "trading_pair": args.pair,
@@ -63,6 +63,18 @@ def _build_config(args, interval: str) -> dict:
         "stop_loss": sl_price,
         "time_limit": args.time_limit,
     }
+    if args.controller_name == "target_trend_ha_v1":
+        cfg.update({
+            "candle_type": args.candle_type_engine,
+            "rsi_enabled": args.rsi_enabled,
+            "rsi_length": args.rsi_length,
+            "rsi_candle_type": args.rsi_candle_type,
+            "rsi_long_min": args.rsi_long_min,
+            "rsi_long_max": args.rsi_long_max,
+            "rsi_short_min": args.rsi_short_min,
+            "rsi_short_max": args.rsi_short_max,
+        })
+    return cfg
 
 
 def _submit(base: str, headers: dict, cfg: dict, args) -> str:
@@ -298,6 +310,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    choices=("standard", "heikin_ashi"),
                    help="heikin_ashi runs a LOCAL simulator (TT flips on HA candles, "
                         "fills at raw prices) with a standard run alongside for comparison")
+    p.add_argument("--controller-name", default="target_trend_v1", dest="controller_name",
+                   choices=("target_trend_v1", "target_trend_ha_v1"),
+                   help="engine controller; target_trend_ha_v1 = HA candles + optional "
+                        "RSI confluence (upload it first via scripts/upload_tt_ha_controller.py)")
+    p.add_argument("--candle-type-engine", default="heikin_ashi", dest="candle_type_engine",
+                   choices=("standard", "heikin_ashi"),
+                   help="candle basis for target_trend_ha_v1 engine runs")
+    p.add_argument("--rsi-enabled", action="store_true", dest="rsi_enabled",
+                   help="gate target_trend_ha_v1 flip entries on RSI band confluence")
+    p.add_argument("--rsi-length", type=int, default=14, dest="rsi_length")
+    p.add_argument("--rsi-candle-type", default="heikin_ashi", dest="rsi_candle_type",
+                   choices=("standard", "heikin_ashi"))
+    p.add_argument("--rsi-long-min", type=float, default=0.0, dest="rsi_long_min")
+    p.add_argument("--rsi-long-max", type=float, default=100.0, dest="rsi_long_max")
+    p.add_argument("--rsi-short-min", type=float, default=0.0, dest="rsi_short_min")
+    p.add_argument("--rsi-short-max", type=float, default=100.0, dest="rsi_short_max")
     p.add_argument("--timeout", type=int, default=1200,
                    help="poll timeout per interval (seconds); 180d/1m backtests take ~12-15 min each")
     args = p.parse_args(argv)
