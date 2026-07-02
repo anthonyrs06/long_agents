@@ -66,6 +66,15 @@ ROTATE_AFTER_CONSECUTIVE_TIMEOUTS = 3
 # Cursor SDK bridge / remote-agent failures — rotate sooner than timeouts.
 ROTATE_AFTER_CONSECUTIVE_CURSOR_ERRORS = 2
 
+# Blocked-session circuit breaker: self-stop after this many consecutive
+# risk-blocked ticks (session fable_ha_cursor_brain_2 burned 78 blocked ticks
+# / 7 hours after a drawdown block). 12 ticks = 1 hour at the 300s cadence.
+# Config key ``stop_after_blocked_ticks`` overrides; 0 disables.
+DEFAULT_STOP_AFTER_BLOCKED_TICKS = 12
+
+# While blocked, notify on the first tick and then only every Nth tick.
+BLOCKED_NOTIFY_EVERY = 6
+
 # Anthropic / Cursor billing errors — pause the loop instead of dead-looping 300s timeouts.
 _BILLING_ERROR_MARKERS = (
     "credit balance is too low",
@@ -126,6 +135,7 @@ class TickEngine:
     _cached_routines_section: str | None = field(default=None, init=False, repr=False)
     _consecutive_timeouts: int = field(default=0, init=False)
     _consecutive_cursor_errors: int = field(default=0, init=False)
+    _consecutive_blocked_ticks: int = field(default=0, init=False)
     _last_regime: str = field(default="", init=False)
     _conflict_streak: int = field(default=0, init=False)
     _prev_open_count: int = field(default=0, init=False)
@@ -284,6 +294,10 @@ class TickEngine:
                     await self._notify(f"Agent {self.agent_id} tick error: {e}")
                     await self._handle_cursor_error_streak(e)
 
+                # Circuit breaker (or similar) stopped the session mid-tick
+                if not self._running:
+                    return
+
                 # Single-tick modes: stop after first tick
                 if mode in ("dry_run", "run_once"):
                     label = "Dry run" if mode == "dry_run" else "Run-once"
@@ -433,23 +447,10 @@ class TickEngine:
             self._emit("risk_state", **risk_state.to_dict())
 
             if risk_state.is_blocked:
-                tick_num = self.journal.record_tick("blocked: " + risk_state.block_reason)
-                self.journal.write_summary(
-                    tick=tick_num,
-                    status="Blocked",
-                    pnl=metrics["total_pnl"],
-                    open_count=metrics["open_count"],
-                    last_action=("blocked: " + risk_state.block_reason)[:100],
-                )
-                self._emit("tick_blocked", reason=risk_state.block_reason)
-                self.journal.append_action(
-                    tick_num,
-                    "tick_blocked",
-                    risk_state.block_reason,
-                )
-                await self._notify(f"Agent {self.agent_id} blocked: {risk_state.block_reason}")
+                await self._handle_blocked_tick(risk_state, metrics)
                 return
 
+            self._consecutive_blocked_ticks = 0
             self._emit(
                 "tick_unblocked",
                 previous_reason=previous_block_reason,
@@ -464,6 +465,8 @@ class TickEngine:
                 metrics["total_pnl"],
                 metrics["open_count"],
             )
+        else:
+            self._consecutive_blocked_ticks = 0
 
         # 5. Build prompt (server credentials are injected via env into MCP process)
         # Cache routine discovery on first tick — routines rarely change mid-session
@@ -948,6 +951,62 @@ class TickEngine:
         except Exception:
             log.exception("Failed to get API client for agent %s", self.agent_id)
             return None
+
+    async def _handle_blocked_tick(self, risk_state, metrics: dict) -> bool:
+        """Journal a risk-blocked tick; stop the session after a blocked streak.
+
+        Returns True when the circuit breaker fired and the session was
+        stopped. Interim notifications are throttled (first tick, then every
+        BLOCKED_NOTIFY_EVERY ticks) — a blocked session otherwise pings the
+        user every 5 minutes for hours.
+        """
+        reason = risk_state.block_reason
+        tick_num = self.journal.record_tick("blocked: " + reason)
+        self.journal.write_summary(
+            tick=tick_num,
+            status="Blocked",
+            pnl=metrics["total_pnl"],
+            open_count=metrics["open_count"],
+            last_action=("blocked: " + reason)[:100],
+        )
+        self._emit("tick_blocked", reason=reason)
+        self.journal.append_action(tick_num, "tick_blocked", reason)
+
+        self._consecutive_blocked_ticks += 1
+        n = self._consecutive_blocked_ticks
+        limit = int(
+            self.config.get("stop_after_blocked_ticks", DEFAULT_STOP_AFTER_BLOCKED_TICKS)
+            or 0
+        )
+
+        if limit and n >= limit:
+            msg = (
+                f"Agent {self.agent_id} stopped by circuit breaker: {n} consecutive "
+                f"blocked ticks ({reason}). The session is over — review the journal "
+                "and start a new session when ready."
+            )
+            log.warning("TickEngine %s: %s", self.agent_id, msg)
+            self.journal.write_summary(
+                tick=tick_num,
+                status="Stopped (circuit breaker)",
+                pnl=metrics["total_pnl"],
+                open_count=metrics["open_count"],
+                last_action=f"circuit breaker after {n} blocked ticks: {reason}"[:100],
+            )
+            self.journal.append_action(tick_num, "circuit_breaker_stop", reason)
+            self._emit("agent_stopped", reason="blocked_circuit_breaker", blocked_ticks=n)
+            await self._notify(msg)
+            self._running = False
+            self.journal.close()
+            _engines.pop(self.agent_id, None)
+            return True
+
+        if n == 1 or n % BLOCKED_NOTIFY_EVERY == 0:
+            remaining = f" (auto-stop after {limit})" if limit else ""
+            await self._notify(
+                f"Agent {self.agent_id} blocked: {reason} — {n} consecutive tick(s){remaining}"
+            )
+        return False
 
     async def _handle_timeout_streak(self, timed_out: bool) -> None:
         """Track consecutive tick timeouts; rotate the managed session and alert
