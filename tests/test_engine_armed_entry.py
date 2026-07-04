@@ -63,6 +63,55 @@ class _FakeClient:
         self.executors = _FakeExecutors()
 
 
+def test_start_clears_stale_intent_from_previous_session(tmp_path, monkeypatch):
+    """An intent armed in session N must not leak into session N+1."""
+    import condor.trading_agent.strategy as strategy_mod
+    from condor.trading_agent.armed_entry import load_armed_entry
+    from condor.trading_agent.strategy import Strategy
+
+    monkeypatch.setattr(strategy_mod, "_DATA_ROOT", tmp_path)
+    strategy = Strategy(
+        id="stale123456",
+        name="Stale Intent Test Agent",
+        description="t",
+        agent_key="claude-managed",
+        instructions="Trade.",
+    )
+    save_armed_entry(strategy.agent_dir, ArmedEntry(direction="long", sl_fraction=0.005, created_tick=170))
+
+    engine = TickEngine(
+        strategy=strategy,
+        config={"agent_key": "claude-managed", "execution_mode": "loop", "risk_limits": {}},
+        chat_id=0,
+        user_id=0,
+    )
+
+    async def _run():
+        await engine.start()
+        await engine.stop()
+
+    asyncio.run(_run())
+    assert load_armed_entry(strategy.agent_dir) is None
+
+
+def test_engine_stamps_candle_type_from_core_routines(tmp_path):
+    """The engine derives the armed-entry candle basis from config, not the LLM."""
+    eng = _engine(tmp_path, {
+        "execution_mode": "dry_run", "margin_quote": 1000, "leverage": 30,
+        "core_routines": [
+            {"name": "market_snapshot", "config": {"candle_type": "heikin_ashi"}},
+            {"name": "target_trend", "config": {"candle_type": "heikin_ashi"}},
+        ],
+    })
+    assert eng._armed_entry_candle_type() == "heikin_ashi"
+
+    eng_std = _engine(tmp_path, {
+        "execution_mode": "dry_run",
+        "core_routines": ["target_trend"],
+    })
+    assert eng_std._armed_entry_candle_type() == "standard"
+
+
 def test_returns_none_when_nothing_armed(tmp_path):
     eng = _engine(tmp_path, {"execution_mode": "loop", "margin_quote": 1000, "leverage": 30})
     out = asyncio.run(eng._run_armed_entry(_FakeClient(_candles((450, 100.0))), position_open=False))

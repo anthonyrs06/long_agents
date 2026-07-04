@@ -45,6 +45,11 @@ class ArmedEntry(BaseModel):
     ttl_ticks: int = Field(default=DEFAULT_TTL_TICKS, description="Auto-expire after N ticks")
     created_tick: int = Field(default=0, description="Tick the intent was armed on")
     note: str = Field(default="", description="Optional rationale")
+    candle_type: str = Field(
+        default="standard",
+        description='Candle basis for flip confirmation ("standard" or "heikin_ashi"). '
+        "Stamped by the engine from agent config at evaluation time.",
+    )
 
     @property
     def side(self) -> int:
@@ -150,6 +155,9 @@ def build_executor_config(
     take_profit = round(0.10 / leverage, 6)
     stop_loss = round(entry.sl_fraction, 6)
     return {
+        # Required by the executors API — omitting it 400s the create
+        # (fable_ha session 4 tick 336).
+        "type": "position_executor",
         "connector_name": connector_name,
         "trading_pair": trading_pair,
         "side": entry.side,
@@ -179,12 +187,16 @@ def _normalize_candles(raw) -> list[dict]:
             if isinstance(c, dict):
                 norm.append({
                     "ts": c.get("timestamp") or c.get("t") or c.get("time") or "",
+                    "o": float(c.get("open") or c.get("o") or 0),
                     "h": float(c.get("high") or c.get("h") or 0),
                     "l": float(c.get("low") or c.get("l") or 0),
                     "c": float(c.get("close") or c.get("c") or 0),
                 })
             elif isinstance(c, (list, tuple)) and len(c) >= 6:
-                norm.append({"ts": c[0], "h": float(c[2]), "l": float(c[3]), "c": float(c[4])})
+                norm.append({
+                    "ts": c[0], "o": float(c[1]), "h": float(c[2]),
+                    "l": float(c[3]), "c": float(c[4]),
+                })
         except (TypeError, ValueError):
             continue
     return norm
@@ -206,16 +218,23 @@ async def run_armed_entry_cycle(
     executor_count: int = 0,
     max_open_executors: int = 1,
     length: int = 10,
+    candle_type: str | None = None,
 ) -> str | None:
     """Evaluate and act on an armed entry. Returns a prompt summary, or None
     when nothing is armed (so the engine adds no [CORE DATA] section).
 
     Honours ``execution_mode``: only ``loop`` creates a live executor;
-    ``dry_run``/``run_once`` simulate (no API call).
+    ``dry_run``/``run_once`` simulate (no API call). ``candle_type`` (engine-
+    stamped from agent config) selects the flip-confirmation basis: an HA
+    agent's intent must fire on the HA flip, not the earlier raw flip.
     """
     entry = load_armed_entry(agent_dir)
     if entry is None:
         return None
+
+    if candle_type and candle_type != entry.candle_type:
+        entry.candle_type = candle_type
+        save_armed_entry(agent_dir, entry)
 
     interval = entry.timeframe
     interval_sec = _INTERVAL_SECONDS.get(interval, 900)
@@ -233,6 +252,19 @@ async def run_armed_entry_cycle(
         if raw:
             live_price = raw[-1]["c"]
         confirmed = drop_unconfirmed_candle(raw, interval_sec)
+        if entry.candle_type == "heikin_ashi" and confirmed:
+            from condor.trading_agent.indicators import heikin_ashi
+
+            ha_o, ha_h, ha_l, ha_c = heikin_ashi(
+                [c.get("o", c["c"]) for c in confirmed],
+                [c["h"] for c in confirmed],
+                [c["l"] for c in confirmed],
+                [c["c"] for c in confirmed],
+            )
+            confirmed = [
+                {**c, "o": ha_o[i], "h": ha_h[i], "l": ha_l[i], "c": ha_c[i]}
+                for i, c in enumerate(confirmed)
+            ]
         if len(confirmed) >= TT_MIN_BARS:
             state = target_trend(
                 [c["h"] for c in confirmed],

@@ -299,9 +299,19 @@ def _local_manage_armed_entry(params: dict) -> dict:
         agent_dir = engine.strategy.agent_dir
         current_tick = engine.journal.tick_count if engine.journal else 0
     else:
-        from condor.trading_agent.journal import resolve_agent_dirs
-        _, agent_dir = resolve_agent_dirs(agent_id)
+        # This tool runs inside the stdio MCP subprocess — the engine registry
+        # is empty there, so the arming tick MUST come from the on-disk journal
+        # (created_tick=0 previously made every intent expire instantly).
+        from condor.trading_agent.journal import JournalManager, resolve_agent_dirs
+        session_dir, agent_dir = resolve_agent_dirs(agent_id)
         current_tick = 0
+        if session_dir and agent_dir:
+            try:
+                current_tick = JournalManager(
+                    agent_id, session_dir=session_dir, agent_dir=agent_dir
+                ).tick_count
+            except Exception:
+                current_tick = 0
     if not agent_dir:
         return {"error": "no agent directory available for this agent"}
 

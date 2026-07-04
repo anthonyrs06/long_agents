@@ -210,6 +210,17 @@ class TickEngine:
         if self._running:
             return
 
+        if not self.is_experiment:
+            # An intent armed in a previous session must not leak into this one
+            # (tick numbering resets, so its TTL math would be wrong).
+            from .armed_entry import clear_armed_entry
+
+            if clear_armed_entry(self.strategy.agent_dir):
+                log.info(
+                    "TickEngine %s: cleared stale armed intent from a previous session",
+                    self.agent_id,
+                )
+
         agent_key = self.config.get("agent_key") or self.strategy.agent_key
         if not self.is_experiment and is_cursor_agent_key(agent_key):
             rotated = await CursorAgentClient.rotate_persisted_agent(
@@ -747,6 +758,17 @@ class TickEngine:
     # Client factory
     # ------------------------------------------------------------------
 
+    def _armed_entry_candle_type(self) -> str:
+        """Candle basis for armed-entry flip confirmation, from agent config.
+
+        Derived from the target_trend core-routine config (single source of
+        truth) so an HA agent's intents fire on HA flips, not raw ones.
+        """
+        for entry in self.config.get("core_routines") or []:
+            if isinstance(entry, dict) and entry.get("name") == "target_trend":
+                return (entry.get("config") or {}).get("candle_type", "standard")
+        return "standard"
+
     async def _run_armed_entry(self, client, position_open: bool) -> str | None:
         """Evaluate and fire a deterministic armed entry on a confirmed TT flip.
 
@@ -784,6 +806,7 @@ class TickEngine:
                 controller_id=self.agent_id,
                 executor_count=risk_state.executor_count,
                 max_open_executors=self.risk.limits.max_open_executors,
+                candle_type=self._armed_entry_candle_type(),
             )
         except Exception:
             log.exception("Armed-entry cycle failed for %s", self.agent_id)
