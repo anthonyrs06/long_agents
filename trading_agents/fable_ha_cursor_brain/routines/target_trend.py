@@ -97,6 +97,31 @@ def _bars_to_hours(bars: int, interval_sec: int) -> str:
     return f"~{hours:.1f}h"
 
 
+
+def _staleness_suffix(candles: list[dict], interval_sec: int, now: float | None = None) -> str:
+    """" — STALE: ..." when the newest confirmed bar is older than 3x interval.
+
+    Turns a frozen feed (15M_FEED_DARK incident: bar count stuck for hours)
+    into an explicit fact the agent can journal instead of inferring.
+    """
+    if not candles or not interval_sec:
+        return ""
+    if now is None:
+        import time
+
+        now = time.time()
+    try:
+        ts = float(candles[-1].get("ts") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ts > 1e12:
+        ts /= 1000.0
+    age = now - ts
+    if age <= 3 * interval_sec:
+        return ""
+    return f" — STALE: last bar {age / 3600:.1f}h old, feed frozen"
+
+
 def _format_line(interval: str, interval_sec: int, state: dict | None, have: int) -> str:
     if state is None:
         return f"{interval}: n/a (need ~{TT_MIN_BARS} confirmed bars, have {have})"
@@ -217,7 +242,10 @@ async def run(config: Config, context: ContextTypes.DEFAULT_TYPE) -> str:
                 [c["c"] for c in candles],
                 length=config.length,
             )
-        lines.append(_format_line(interval, interval_sec, state, len(candles)))
+        lines.append(
+            _format_line(interval, interval_sec, state, len(candles))
+            + _staleness_suffix(candles, interval_sec)
+        )
 
         # 15m is the trading frame: add the provisional lead-up-to-flip read so
         # the brain can pre-position (arm an entry) as a flip forms.

@@ -26,6 +26,15 @@ from condor.trading_agent.indicators import (
 )
 
 
+# Fetch size for ALL candle requests: hummingbot-api sizes a shared feed by the
+# FIRST request's max_records for a (connector, pair, interval); core routines
+# run concurrently, so a small request here can permanently cap the feed below
+# Target Trend's ~400-bar warm-up (the 15M_FEED_DARK incident). Fetch big,
+# slice locally — display windows keep downstream numbers byte-identical.
+_FETCH_RECORDS = 650
+_DISPLAY_BARS = {"1m": 60, "5m": 48, "15m": 64}
+
+
 class Config(BaseModel):
     """Per-tick market snapshot: price, candles, book, slippage, funding, indicators."""
     connector_name: str = Field(default="hyperliquid_perpetual", description="Exchange connector")
@@ -192,9 +201,9 @@ async def run(config: Config, context: ContextTypes.DEFAULT_TYPE) -> str:
         )
 
     # --- Candles (1m + 5m + 15m) ---
-    candles_1m = await _fetch_candles(client, config, "1m", 60)
-    candles_5m = await _fetch_candles(client, config, "5m", 48)
-    candles_15m = await _fetch_candles(client, config, "15m", 64)
+    candles_1m = (await _fetch_candles(client, config, "1m", _FETCH_RECORDS))[-_DISPLAY_BARS["1m"]:]
+    candles_5m = (await _fetch_candles(client, config, "5m", _FETCH_RECORDS))[-_DISPLAY_BARS["5m"]:]
+    candles_15m = (await _fetch_candles(client, config, "15m", _FETCH_RECORDS))[-_DISPLAY_BARS["15m"]:]
     if not candles_1m:
         return "Error: no 1m candle data available"
 

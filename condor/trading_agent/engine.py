@@ -75,6 +75,20 @@ DEFAULT_STOP_AFTER_BLOCKED_TICKS = 12
 # While blocked, notify on the first tick and then only every Nth tick.
 BLOCKED_NOTIFY_EVERY = 6
 
+# Dark-feed watchdog: notify (never stop — FLAT-on-missing-data is the correct
+# agent response) after this many consecutive ticks with dark/failed core data.
+# fable_ha session 4 burned 98 silent ticks on a frozen 15m feed.
+# Config key ``dark_feed_notify_after`` overrides; 0 disables.
+DARK_FEED_NOTIFY_AFTER = 3
+DARK_FEED_RENOTIFY_EVERY = 12  # 1 hour at the 300s cadence
+
+# Substrings in core-data summaries that indicate missing/stale market data.
+_DARK_FEED_PATTERNS = (
+    "n/a (need ~",       # TT warm-up shortfall (capped feed)
+    "— STALE:",          # frozen feed marker from target_trend routines
+    "(core routine ",    # routine failed / not found / timed out
+)
+
 # Anthropic / Cursor billing errors — pause the loop instead of dead-looping 300s timeouts.
 _BILLING_ERROR_MARKERS = (
     "credit balance is too low",
@@ -136,6 +150,7 @@ class TickEngine:
     _consecutive_timeouts: int = field(default=0, init=False)
     _consecutive_cursor_errors: int = field(default=0, init=False)
     _consecutive_blocked_ticks: int = field(default=0, init=False)
+    _consecutive_dark_ticks: int = field(default=0, init=False)
     _last_regime: str = field(default="", init=False)
     _conflict_streak: int = field(default=0, init=False)
     _prev_open_count: int = field(default=0, init=False)
@@ -374,6 +389,7 @@ class TickEngine:
         core_data_summaries.update(
             await self._collect_core_routine_data(position_open=bool(positions_data))
         )
+        await self._check_dark_feeds(core_data_summaries)
 
         # 2c. Deterministic armed-entry: fire on a confirmed Target Trend flip
         # without waiting for the LLM (no-op unless state/armed_entry.json exists).
@@ -951,6 +967,50 @@ class TickEngine:
         except Exception:
             log.exception("Failed to get API client for agent %s", self.agent_id)
             return None
+
+    async def _check_dark_feeds(self, core_data: dict[str, str]) -> None:
+        """Notify when core market data stays dark/stale for consecutive ticks.
+
+        Notify-only: a data outage is not a risk breach and the agents already
+        hold FLAT on missing data — the failure mode this fixes is silence
+        (98 unnoticed 15M_FEED_DARK ticks). First notification after
+        ``dark_feed_notify_after`` consecutive dark ticks, then throttled.
+        """
+        threshold = int(
+            self.config.get("dark_feed_notify_after", DARK_FEED_NOTIFY_AFTER) or 0
+        )
+        if not threshold:
+            return
+
+        dark_sections = [
+            name
+            for name, summary in (core_data or {}).items()
+            if any(p in (summary or "") for p in _DARK_FEED_PATTERNS)
+        ]
+        if not dark_sections:
+            self._consecutive_dark_ticks = 0
+            return
+
+        self._consecutive_dark_ticks += 1
+        n = self._consecutive_dark_ticks
+        should_notify = n == threshold or (
+            n > threshold and (n - threshold) % DARK_FEED_RENOTIFY_EVERY == 0
+        )
+        if not should_notify:
+            return
+
+        detail = "; ".join(
+            f"{name}: {(core_data.get(name) or '')[:120]}" for name in dark_sections[:3]
+        )
+        log.warning(
+            "TickEngine %s: core data dark for %d consecutive ticks (%s)",
+            self.agent_id, n, ", ".join(dark_sections),
+        )
+        self._emit("feed_dark", ticks=n, sections=dark_sections)
+        await self._notify(
+            f"⚠️ Agent {self.agent_id}: market data DARK for {n} consecutive ticks — "
+            f"{detail}. Agent is holding FLAT; check the hummingbot-api candle feeds."
+        )
 
     async def _handle_blocked_tick(self, risk_state, metrics: dict) -> bool:
         """Journal a risk-blocked tick; stop the session after a blocked streak.
