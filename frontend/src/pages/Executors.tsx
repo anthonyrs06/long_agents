@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { ExecutorChart } from "@/components/charts/ExecutorChart";
 import { useRates } from "@/hooks/useRates";
@@ -992,14 +992,24 @@ function StopConfirmDialog({
 export function Executors() {
   const { server } = useServer();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const [selectedExecutor, setSelectedExecutor] = useState<ExecutorInfo | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const controllerFromUrl = searchParams.get("controller")?.trim() || "";
   const [filters, setFilters] = useState({
     executor_types: [] as string[],
     trading_pair: "",
-    controller_ids: [] as string[],
+    controller_ids: controllerFromUrl ? [controllerFromUrl] : ([] as string[]),
   });
+
+  useEffect(() => {
+    const c = searchParams.get("controller")?.trim() || "";
+    if (!c) return;
+    setFilters((f) =>
+      f.controller_ids.includes(c) ? f : { ...f, controller_ids: [c] },
+    );
+  }, [searchParams]);
   const PAGE_SIZE = 500;
   const [maxPages, setMaxPages] = useState<number>(4); // 4 * 500 = 2000 cap by default
   const [historyCollapsed, setHistoryCollapsed] = useState(false);

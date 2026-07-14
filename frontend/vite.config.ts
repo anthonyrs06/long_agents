@@ -15,9 +15,9 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": "http://localhost:8088",
+      "/api": "http://localhost:7777",
       "/ws": {
-        target: "ws://localhost:8088",
+        target: "ws://localhost:7777",
         ws: true,
       },
     },

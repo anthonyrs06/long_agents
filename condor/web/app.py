@@ -9,7 +9,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from condor.web.routes import agents, archived, auth, backtesting, bots, chat_ws, controller_performance, executors, market, portfolio, positions, reports, routines, servers, settings, transcribe, ws
+from condor.web.routes import (
+    agents,
+    archived,
+    auth,
+    backtesting,
+    bots,
+    chat_ws,
+    controller_performance,
+    executors,
+    market,
+    portfolio,
+    positions,
+    reports,
+    routines,
+    servers,
+    settings,
+    transcribe,
+    webhook_strategies,
+    webhooks,
+    ws,
+)
 
 
 def _build_cors_origins() -> list[str]:
@@ -59,6 +79,17 @@ def create_app() -> FastAPI:
     app.include_router(settings.router, prefix="/api/v1")
     app.include_router(chat_ws.router, prefix="/api/v1")
     app.include_router(transcribe.router, prefix="/api/v1")
+    app.include_router(webhook_strategies.router, prefix="/api/v1")
+    app.include_router(webhooks.router, prefix="/api/v1")
+
+    @app.on_event("startup")
+    async def _start_webhook_watcher() -> None:
+        try:
+            from condor.webhook.watcher import get_close_watcher
+
+            get_close_watcher().start()
+        except Exception:
+            pass
 
     # ── Serve report HTML files ──
     reports_dir = Path(__file__).resolve().parent.parent.parent / "reports"

@@ -20,8 +20,7 @@ from telegram.ext import (
 from condor.persistence import SafePicklePersistence
 from handlers import clear_all_input_states
 from utils.auth import restricted
-from utils.config import WEB_PORT, WEB_URL
-from utils.config import TELEGRAM_TOKEN
+from utils.config import WEB_PORT, TELEGRAM_TOKEN
 
 # Enable logging
 logging.basicConfig(
@@ -57,13 +56,15 @@ def _get_start_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
 async def web_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Generate a one-time login link for the web dashboard."""
     from condor.web.auth import create_login_token
+    import utils.config as config_mod
 
     user = update.effective_user
     token = create_login_token(user.id, user.username or "", user.first_name or "")
 
-    url = f"{WEB_URL}/login?token={token}"
-    _hostname = urlparse(WEB_URL).hostname or ""
-    is_localhost = "localhost" in WEB_URL or "127.0.0.1" in WEB_URL or "." not in _hostname
+    web_url = config_mod.WEB_URL
+    url = f"{web_url}/login?token={token}"
+    _hostname = urlparse(web_url).hostname or ""
+    is_localhost = "localhost" in web_url or "127.0.0.1" in web_url or "." not in _hostname
 
     if is_localhost:
         await update.message.reply_text(
@@ -630,8 +631,19 @@ async def _run_dual(application: Application) -> None:
 
     import uvicorn
 
+    import utils.config as config_mod
     from condor.web.app import create_app
     from condor.web.ws_manager import get_ws_manager
+    from utils.ngrok_tunnel import (
+        ensure_ngrok_web_url,
+        ngrok_watchdog_loop,
+        stop_ngrok,
+    )
+
+    public_url = ensure_ngrok_web_url(WEB_PORT)
+    if public_url:
+        config_mod.WEB_URL = public_url
+        logger.info("Public WEB_URL=%s", public_url)
 
     # Initialize and start the Telegram application
     await application.initialize()
@@ -654,11 +666,28 @@ async def _run_dual(application: Application) -> None:
 
     # Notify admin that Condor has started
     from utils.config import ADMIN_USER_ID
-    if ADMIN_USER_ID:
+
+    async def _notify_ngrok_reconnected(url: str) -> None:
+        config_mod.WEB_URL = url
+        logger.info("ngrok reconnected: %s", url)
+        if not ADMIN_USER_ID:
+            return
         try:
             await application.bot.send_message(
                 chat_id=int(ADMIN_USER_ID),
-                text="Condor is online and ready.",
+                text=f"ngrok reconnected.\n\nPublic WEB_URL:\n{url}",
+            )
+        except Exception as e:
+            logger.warning("Failed to send ngrok reconnect notice: %s", e)
+
+    if ADMIN_USER_ID:
+        online_text = "Condor is online and ready."
+        if public_url:
+            online_text += f"\n\nPublic WEB_URL:\n{public_url}\n(use Webhooks UI to copy TradingView URLs)"
+        try:
+            await application.bot.send_message(
+                chat_id=int(ADMIN_USER_ID),
+                text=online_text,
             )
         except Exception as e:
             logger.warning(f"Failed to send startup notification to admin: {e}")
@@ -678,18 +707,40 @@ async def _run_dual(application: Application) -> None:
     # Run uvicorn as a task
     web_task = asyncio.create_task(server.serve())
 
+    watchdog_task = None
+    if public_url or os.environ.get("NGROK_AUTO", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        watchdog_task = asyncio.create_task(
+            ngrok_watchdog_loop(
+                WEB_PORT,
+                interval_sec=30.0,
+                on_reconnected=_notify_ngrok_reconnected,
+            ),
+            name="ngrok-watchdog",
+        )
+
     # Wait until shutdown signal
     await shutdown_event.wait()
 
     logger.info("Shutting down...")
+    if watchdog_task is not None:
+        watchdog_task.cancel()
+        try:
+            await watchdog_task
+        except asyncio.CancelledError:
+            pass
     server.should_exit = True
     await web_task
+    stop_ngrok()
 
     # Graceful Telegram shutdown
     await application.updater.stop()
     await application.stop()
     await application.shutdown()
-
 
 if __name__ == "__main__":
     # Add custom methods to the application object

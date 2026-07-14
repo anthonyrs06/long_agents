@@ -10,6 +10,7 @@ import {
   Sun,
   Swords,
   Wallet,
+  Webhook,
   Zap,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
@@ -30,6 +31,7 @@ const NAV_ITEMS = [
   { to: "/bots", icon: Bot, label: "Bots" },
   { to: "/executors", icon: Activity, label: "Executors" },
   { to: "/agents", icon: Brain, label: "Agents" },
+  { to: "/webhooks", icon: Webhook, label: "Webhooks" },
   { to: "/routines", icon: Zap, label: "Routines" },
 ] as const;
 
@@ -40,7 +42,7 @@ export function AppShell() {
   const [chatOpen, setChatOpen] = useState(false);
   const { hasKeys, isLoading: keysLoading } = useCredentials();
 
-  const exemptRoutes = ["/routines", "/settings"];
+  const exemptRoutes = ["/routines", "/settings", "/webhooks"];
   const showKeysOverlay = server && !keysLoading && !hasKeys && !exemptRoutes.some((r) => pathname.startsWith(r));
 
   // Prefetch core data (executors, bots) and subscribe to WS channels early

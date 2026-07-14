@@ -677,6 +677,82 @@ export interface ChatOptionsResponse {
   default_mode: string;
 }
 
+// ── Webhook strategies ──
+
+export interface WebhookTrailingStop {
+  activation_price: number;
+  trailing_delta: number;
+}
+
+export interface WebhookContextPrefs {
+  heikin_ashi: boolean;
+  target_trend: boolean;
+  candles_raw: string[];
+  order_book: boolean;
+  funding: boolean;
+}
+
+export interface WebhookStrategyInfo {
+  strategy_id: string;
+  name: string;
+  server: string;
+  connector_name: string;
+  trading_pair: string;
+  leverage: number;
+  notional_quote: number;
+  take_profit: number;
+  stop_loss: number;
+  trailing_stop: WebhookTrailingStop;
+  controller_id: string;
+  time_limit_sec: number | null;
+  on_opposite_signal: "close_and_flip" | "block" | "ignore";
+  max_open_positions: number;
+  cooldown_sec: number;
+  enabled: boolean;
+  dry_run: boolean;
+  account_name: string;
+  context: WebhookContextPrefs;
+  has_secret: boolean;
+  secret_masked?: string | null;
+  webhook_url?: string;
+  webhook_url_with_secret?: string;
+  /** Present on JWT CRUD responses when stored (create/rotate/list/get). */
+  secret?: string;
+}
+
+export interface WebhookTradeEvent {
+  ts?: string;
+  event?: string;
+  status?: string;
+  side?: number | string;
+  alert_id?: string;
+  executor_id?: string | null;
+  trade_id?: string;
+  [key: string]: unknown;
+}
+
+export interface WebhookStrategyCreate {
+  strategy_id: string;
+  name: string;
+  server: string;
+  connector_name: string;
+  trading_pair: string;
+  leverage: number;
+  notional_quote: number;
+  take_profit: number;
+  stop_loss: number;
+  trailing_stop: WebhookTrailingStop;
+  time_limit_sec?: number | null;
+  on_opposite_signal?: "close_and_flip" | "block" | "ignore";
+  max_open_positions?: number;
+  cooldown_sec?: number;
+  enabled?: boolean;
+  dry_run?: boolean;
+  account_name?: string;
+  controller_id?: string;
+  context?: WebhookContextPrefs;
+}
+
 // ── Backtesting ──
 
 export interface BacktestTask {
@@ -1363,4 +1439,40 @@ export const api = {
 
   getChatOptions: () =>
     apiFetch<ChatOptionsResponse>("/api/v1/chat/options"),
+
+  // ── Webhook strategies ──
+
+  listWebhookStrategies: () =>
+    apiFetch<{ strategies: WebhookStrategyInfo[] }>("/api/v1/webhook-strategies"),
+
+  getWebhookStrategy: (id: string) =>
+    apiFetch<WebhookStrategyInfo>(`/api/v1/webhook-strategies/${encodeURIComponent(id)}`),
+
+  createWebhookStrategy: (data: WebhookStrategyCreate) =>
+    apiFetch<WebhookStrategyInfo & { secret: string }>("/api/v1/webhook-strategies", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  updateWebhookStrategy: (id: string, data: Partial<WebhookStrategyCreate>) =>
+    apiFetch<WebhookStrategyInfo>(`/api/v1/webhook-strategies/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  rotateWebhookSecret: (id: string) =>
+    apiFetch<WebhookStrategyInfo & { secret: string }>(
+      `/api/v1/webhook-strategies/${encodeURIComponent(id)}/rotate-secret`,
+      { method: "POST" },
+    ),
+
+  listWebhookStrategyTrades: (id: string, limit = 100) =>
+    apiFetch<{ strategy_id: string; events: WebhookTradeEvent[] }>(
+      `/api/v1/webhook-strategies/${encodeURIComponent(id)}/trades?limit=${limit}`,
+    ),
+
+  deleteWebhookStrategy: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/webhook-strategies/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Condor LaunchAgent — keeps Condor (+ auto-ngrok) alive outside Cursor.
+
+  Install:
+    1. Copy and edit paths below (REPO_ROOT, log dir).
+    2. mkdir -p ~/Library/Logs/condor
+    3. cp deploy/com.condor.app.plist.template ~/Library/LaunchAgents/com.condor.app.plist
+    4. launchctl load ~/Library/LaunchAgents/com.condor.app.plist
+
+  Stop:
+    launchctl unload ~/Library/LaunchAgents/com.condor.app.plist
+
+  Requires .env with NGROK_AUTO=true (and secrets) in REPO_ROOT.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.condor.app</string>
+
+  <key>WorkingDirectory</key>
+  <string>REPO_ROOT</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>REPO_ROOT/deploy/run-condor.sh</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>HOME/Library/Logs/condor/stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>HOME/Library/Logs/condor/stderr.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- caffeinate on by default in run-condor.sh; set false to allow idle sleep -->
+    <key>CONDOR_CAFFEINATE</key>
+    <string>true</string>
+  </dict>
+</dict>
+</plist>

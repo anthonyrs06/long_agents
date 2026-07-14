@@ -103,7 +103,7 @@ export function useChatSocket() {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const host = import.meta.env.DEV ? "localhost:8088" : window.location.host;
+    const host = import.meta.env.DEV ? "localhost:7777" : window.location.host;
     const url = `${protocol}//${host}/api/v1/ws/chat?token=${token}`;
 
     const ws = new WebSocket(url);
