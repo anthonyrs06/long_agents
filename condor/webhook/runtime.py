@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from typing import Any
 
 from condor.fetchers.executors import create_executor, fetch_all_executors, stop_executor
 from condor.webhook.context import capture_trade_context
-from condor.webhook.ledger import default_trades_root
+from condor.webhook.ledger import TradeLedger, default_trades_root
 from condor.webhook.models import WebhookStrategy
 from condor.webhook.service import WebhookEntryService
 
 log = logging.getLogger(__name__)
+
+_TERMINATED = frozenset({"terminated", "completed", "failed", "stopped", "closed"})
 
 
 async def _get_client(server_name: str):
@@ -19,6 +22,104 @@ async def _get_client(server_name: str):
 
     cm = get_config_manager()
     return await cm.get_client(server_name)
+
+
+def _executor_id(ex: dict[str, Any]) -> str:
+    return str(ex.get("executor_id") or ex.get("id") or "")
+
+
+def _controller_id(ex: dict[str, Any]) -> str:
+    return str(
+        (ex.get("config") or {}).get("controller_id")
+        or ex.get("controller_id")
+        or ""
+    )
+
+
+def _is_open_executor(ex: dict[str, Any]) -> bool:
+    status = str(ex.get("status") or ex.get("executor_status") or "").lower()
+    return status not in _TERMINATED
+
+
+async def enrich_strategies_runtime(
+    strategies: list[WebhookStrategy],
+    *,
+    ledger: TradeLedger | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch open-executor + last-event lookup for webhook strategy list/get.
+
+    One Hummingbot fetch per distinct ``strategy.server``. Failures are isolated
+    so the UI still gets strategies with count 0 + ``open_lookup_error``.
+    """
+    ledger = ledger or TradeLedger()
+    out: dict[str, dict[str, Any]] = {}
+    for s in strategies:
+        last_events = ledger.read_events(s.strategy_id, limit=1)
+        last_ts = None
+        if last_events:
+            ts = last_events[0].get("ts")
+            last_ts = str(ts) if ts else None
+        out[s.strategy_id] = {
+            "open_executor_count": 0,
+            "open_executor_ids": [],
+            "last_event_ts": last_ts,
+            "open_lookup_error": None,
+        }
+
+    if not strategies:
+        return out
+
+    by_server: dict[str, list[WebhookStrategy]] = defaultdict(list)
+    for s in strategies:
+        by_server[s.server].append(s)
+
+    for server_name, server_strategies in by_server.items():
+        wanted = {s.controller_id: s.strategy_id for s in server_strategies}
+        try:
+            client = await _get_client(server_name)
+            controller_ids = list(wanted.keys())
+            try:
+                items = await fetch_all_executors(client, controller_ids=controller_ids)
+            except TypeError:
+                items = await fetch_all_executors(client)
+        except Exception as e:
+            err = str(e)[:200]
+            log.warning("webhook open-executor lookup failed for server=%s: %s", server_name, err)
+            for s in server_strategies:
+                out[s.strategy_id]["open_lookup_error"] = err
+            continue
+
+        open_by_controller: dict[str, list[str]] = defaultdict(list)
+        for ex in items:
+            if not _is_open_executor(ex):
+                continue
+            cid = _controller_id(ex)
+            if cid not in wanted:
+                continue
+            eid = _executor_id(ex)
+            if eid:
+                open_by_controller[cid].append(eid)
+
+        for s in server_strategies:
+            ids = open_by_controller.get(s.controller_id, [])
+            out[s.strategy_id]["open_executor_count"] = len(ids)
+            out[s.strategy_id]["open_executor_ids"] = ids
+
+    return out
+
+
+def apply_runtime_enrichment(public: dict[str, Any], runtime: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge runtime fields onto a strategy public dict."""
+    runtime = runtime or {}
+    public["open_executor_count"] = int(runtime.get("open_executor_count") or 0)
+    public["open_executor_ids"] = list(runtime.get("open_executor_ids") or [])
+    public["last_event_ts"] = runtime.get("last_event_ts")
+    err = runtime.get("open_lookup_error")
+    if err:
+        public["open_lookup_error"] = err
+    else:
+        public["open_lookup_error"] = None
+    return public
 
 
 async def create_executor_for_strategy(
@@ -55,13 +156,7 @@ async def list_open_for_strategy(*, strategy: WebhookStrategy) -> list[dict[str,
             if str((ex.get("config") or ex).get("controller_id") or ex.get("controller_id") or "")
             == strategy.controller_id
         ]
-    active = []
-    for ex in items:
-        status = str(ex.get("status") or ex.get("executor_status") or "").lower()
-        if status in {"terminated", "completed", "failed", "stopped", "closed"}:
-            continue
-        active.append(ex)
-    return active
+    return [ex for ex in items if _is_open_executor(ex)]
 
 
 async def get_mid_for_strategy(*, strategy: WebhookStrategy) -> float:

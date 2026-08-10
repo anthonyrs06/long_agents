@@ -9,6 +9,7 @@ from condor.webhook.models import (
     OppositeSignalPolicy,
     TrailingStop,
     WebhookStrategy,
+    strategy_from_dict,
     validate_strategy,
 )
 from condor.webhook.opposite import OppositeDecision, decide_opposite_signal
@@ -44,7 +45,7 @@ def test_validate_strategy_requires_trailing():
         connector_name="hyperliquid_perpetual",
         trading_pair="BTC-USD",
         leverage=10,
-        notional_quote=100,
+        margin_quote=10,
         take_profit=0.02,
         stop_loss=0.01,
         trailing_stop=TrailingStop(activation_price=0.0, trailing_delta=0.005),
@@ -53,25 +54,27 @@ def test_validate_strategy_requires_trailing():
         validate_strategy(s)
 
 
-def test_build_executor_config_includes_trailing_stop():
+def test_build_executor_config_sizes_from_margin_times_leverage():
+    """$1 margin at 30x → $30 notional → amount = 30 / mid."""
     strategy = WebhookStrategy(
         strategy_id="tv_btc",
         name="BTC",
         server="local",
         connector_name="hyperliquid_perpetual",
         trading_pair="BTC-USD",
-        leverage=10,
-        notional_quote=100,
+        leverage=30,
+        margin_quote=1.0,
         take_profit=0.02,
         stop_loss=0.01,
         trailing_stop=TrailingStop(activation_price=0.015, trailing_delta=0.005),
         controller_id="tv_webhook_btc",
     )
+    assert strategy.notional_quote == pytest.approx(30.0)
     cfg = build_position_executor_config(strategy, side=1, mid_price=50000.0)
     assert cfg["type"] == "position_executor"
     assert cfg["side"] == 1
-    assert cfg["amount"] == pytest.approx(0.002, rel=1e-6)
-    assert cfg["leverage"] == 10
+    assert cfg["amount"] == pytest.approx(0.0006, rel=1e-6)
+    assert cfg["leverage"] == 30
     tbc = cfg["triple_barrier_config"]
     assert tbc["take_profit"] == 0.02
     assert tbc["stop_loss"] == 0.01
@@ -80,6 +83,70 @@ def test_build_executor_config_includes_trailing_stop():
         "trailing_delta": 0.005,
     }
     assert cfg["controller_id"] == "tv_webhook_btc"
+
+
+def test_strategy_from_dict_accepts_margin_quote():
+    s = strategy_from_dict(
+        {
+            "strategy_id": "tv_m",
+            "name": "M",
+            "server": "local",
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "leverage": 30,
+            "margin_quote": 1.0,
+            "take_profit": 0.02,
+            "stop_loss": 0.01,
+            "trailing_stop": {"activation_price": 0.015, "trailing_delta": 0.005},
+        }
+    )
+    assert s.margin_quote == 1.0
+    assert s.notional_quote == pytest.approx(30.0)
+
+
+def test_strategy_from_dict_legacy_notional_converts_to_margin():
+    """Legacy YAML notional_quote was position size; preserve size via margin = notional/lev."""
+    s = strategy_from_dict(
+        {
+            "strategy_id": "tv_legacy",
+            "name": "L",
+            "server": "local",
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "leverage": 10,
+            "notional_quote": 100,
+            "take_profit": 0.02,
+            "stop_loss": 0.01,
+            "trailing_stop": {"activation_price": 0.015, "trailing_delta": 0.005},
+        }
+    )
+    assert s.margin_quote == pytest.approx(10.0)
+    assert s.notional_quote == pytest.approx(100.0)
+    cfg = build_position_executor_config(s, side=1, mid_price=50000.0)
+    assert cfg["amount"] == pytest.approx(0.002, rel=1e-6)
+
+
+def test_public_dict_exposes_margin_and_derived_notional():
+    s = WebhookStrategy(
+        strategy_id="tv_p",
+        name="P",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=30,
+        margin_quote=1.0,
+        take_profit=0.02,
+        stop_loss=0.01,
+        trailing_stop=TrailingStop(0.015, 0.005),
+    )
+    pub = s.to_public_dict()
+    assert pub["margin_quote"] == 1.0
+    assert pub["notional_quote"] == pytest.approx(30.0)
+    assert "notional_quote" in s.to_storage_dict() or "margin_quote" in s.to_storage_dict()
+    stored = s.to_storage_dict()
+    assert stored["margin_quote"] == 1.0
+    # Derived notional kept for older Condor processes / ledger readers.
+    assert stored.get("notional_quote") == pytest.approx(30.0)
 
 
 def test_opposite_same_side_is_noop():
@@ -144,7 +211,7 @@ def test_dry_run_entry_does_not_create_executor(tmp_path):
         connector_name="hyperliquid_perpetual",
         trading_pair="BTC-USD",
         leverage=10,
-        notional_quote=100,
+        margin_quote=10,
         take_profit=0.02,
         stop_loss=0.01,
         trailing_stop=TrailingStop(activation_price=0.015, trailing_delta=0.005),
@@ -195,7 +262,7 @@ def test_create_executor_runs_before_context_capture(tmp_path):
         connector_name="hyperliquid_perpetual",
         trading_pair="BTC-USD",
         leverage=10,
-        notional_quote=100,
+        margin_quote=10,
         take_profit=0.02,
         stop_loss=0.01,
         trailing_stop=TrailingStop(activation_price=0.015, trailing_delta=0.005),

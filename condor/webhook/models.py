@@ -51,7 +51,7 @@ class WebhookStrategy:
     connector_name: str
     trading_pair: str
     leverage: int
-    notional_quote: float
+    margin_quote: float
     take_profit: float
     stop_loss: float
     trailing_stop: TrailingStop
@@ -79,6 +79,11 @@ class WebhookStrategy:
                 k: v for k, v in self.context.items() if k in ContextPrefs.__dataclass_fields__
             })
 
+    @property
+    def notional_quote(self) -> float:
+        """Position size in quote = margin × leverage."""
+        return float(self.margin_quote) * max(int(self.leverage), 1)
+
     def to_public_dict(self, *, include_secret_hint: bool = False) -> dict[str, Any]:
         data = {
             "strategy_id": self.strategy_id,
@@ -87,6 +92,7 @@ class WebhookStrategy:
             "connector_name": self.connector_name,
             "trading_pair": self.trading_pair,
             "leverage": self.leverage,
+            "margin_quote": self.margin_quote,
             "notional_quote": self.notional_quote,
             "take_profit": self.take_profit,
             "stop_loss": self.stop_loss,
@@ -113,6 +119,8 @@ class WebhookStrategy:
         d["on_opposite_signal"] = self.on_opposite_signal.value
         d["trailing_stop"] = self.trailing_stop.to_dict()
         d["context"] = self.context.to_dict()
+        # Derived notional for older readers / audits (margin_quote is source of truth).
+        d["notional_quote"] = self.notional_quote
         return d
 
 
@@ -121,8 +129,8 @@ def validate_strategy(strategy: WebhookStrategy) -> None:
         raise ValueError("strategy_id must be alphanumeric (underscores/hyphens ok)")
     if strategy.leverage < 1:
         raise ValueError("leverage must be >= 1")
-    if strategy.notional_quote <= 0:
-        raise ValueError("notional_quote must be > 0")
+    if strategy.margin_quote <= 0:
+        raise ValueError("margin_quote must be > 0")
     if strategy.take_profit <= 0 or strategy.stop_loss <= 0:
         raise ValueError("take_profit and stop_loss must be > 0")
     ts = strategy.trailing_stop
@@ -152,6 +160,13 @@ def strategy_from_dict(data: dict[str, Any]) -> WebhookStrategy:
         order_book=bool(ctx.get("order_book", True)),
         funding=bool(ctx.get("funding", True)),
     )
+    leverage = max(int(payload.get("leverage") or 1), 1)
+    if payload.get("margin_quote") is not None:
+        payload["margin_quote"] = float(payload["margin_quote"])
+    elif payload.get("notional_quote") is not None:
+        # Legacy YAML stored position notional; convert to margin.
+        payload["margin_quote"] = float(payload["notional_quote"]) / leverage
+    payload.pop("notional_quote", None)
     known = set(WebhookStrategy.__dataclass_fields__)
     filtered = {k: v for k, v in payload.items() if k in known}
     strategy = WebhookStrategy(**filtered)

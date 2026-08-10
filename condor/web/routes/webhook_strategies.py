@@ -12,6 +12,7 @@ from condor.web.auth import get_current_user
 from condor.web.models import WebUser
 from condor.webhook.ledger import TradeLedger
 from condor.webhook.models import OppositeSignalPolicy
+from condor.webhook.runtime import apply_runtime_enrichment, enrich_strategies_runtime
 from condor.webhook.store import StrategyStore
 
 router = APIRouter(prefix="/webhook-strategies", tags=["webhook-strategies"])
@@ -57,8 +58,10 @@ class StrategyCreateBody(BaseModel):
     server: str
     connector_name: str
     trading_pair: str
-    leverage: int = 10
-    notional_quote: float = 100
+    leverage: int = Field(default=10, ge=1)
+    margin_quote: Optional[float] = Field(default=10, gt=0)
+    # Legacy create payloads may still send notional_quote (position size).
+    notional_quote: Optional[float] = Field(default=None, gt=0)
     take_profit: float
     stop_loss: float
     trailing_stop: TrailingStopBody
@@ -78,8 +81,9 @@ class StrategyUpdateBody(BaseModel):
     server: Optional[str] = None
     connector_name: Optional[str] = None
     trading_pair: Optional[str] = None
-    leverage: Optional[int] = None
-    notional_quote: Optional[float] = None
+    leverage: Optional[int] = Field(default=None, ge=1)
+    margin_quote: Optional[float] = Field(default=None, gt=0)
+    notional_quote: Optional[float] = Field(default=None, gt=0)
     take_profit: Optional[float] = None
     stop_loss: Optional[float] = None
     trailing_stop: Optional[TrailingStopBody] = None
@@ -100,11 +104,23 @@ async def list_strategies(
     _user: WebUser = Depends(get_current_user),
 ):
     store = _store()
+    ok, broken = store.list_with_errors()
+    runtime = await enrich_strategies_runtime(ok)
     return {
         "strategies": [
-            _with_url(request, s.to_public_dict(include_secret_hint=True))
-            for s in store.list()
-        ]
+            _with_url(
+                request,
+                apply_runtime_enrichment(
+                    s.to_public_dict(include_secret_hint=True),
+                    runtime.get(s.strategy_id),
+                ),
+            )
+            for s in ok
+        ],
+        "broken": [
+            {"strategy_id": b.strategy_id, "error": b.error}
+            for b in broken
+        ],
     }
 
 
@@ -118,10 +134,24 @@ async def create_strategy(
     try:
         strategy, secret = store.create(body.model_dump(exclude_none=True))
     except FileExistsError:
-        raise HTTPException(status_code=409, detail="strategy_id already exists")
+        sid = body.strategy_id.strip()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"strategy_id '{sid}' already exists — open it to edit, "
+                "or delete it first, then create again"
+            ),
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    data = _with_url(request, strategy.to_public_dict(include_secret_hint=True))
+    runtime = await enrich_strategies_runtime([strategy])
+    data = _with_url(
+        request,
+        apply_runtime_enrichment(
+            strategy.to_public_dict(include_secret_hint=True),
+            runtime.get(strategy.strategy_id),
+        ),
+    )
     data["secret"] = secret
     return data
 
@@ -137,7 +167,14 @@ async def get_strategy(
         strategy = store.get(strategy_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="strategy not found")
-    return _with_url(request, strategy.to_public_dict(include_secret_hint=True))
+    runtime = await enrich_strategies_runtime([strategy])
+    return _with_url(
+        request,
+        apply_runtime_enrichment(
+            strategy.to_public_dict(include_secret_hint=True),
+            runtime.get(strategy.strategy_id),
+        ),
+    )
 
 
 @router.put("/{strategy_id}")
@@ -157,7 +194,14 @@ async def update_strategy(
         raise HTTPException(status_code=404, detail="strategy not found")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _with_url(request, strategy.to_public_dict(include_secret_hint=True))
+    runtime = await enrich_strategies_runtime([strategy])
+    return _with_url(
+        request,
+        apply_runtime_enrichment(
+            strategy.to_public_dict(include_secret_hint=True),
+            runtime.get(strategy.strategy_id),
+        ),
+    )
 
 
 @router.post("/{strategy_id}/rotate-secret")
@@ -171,7 +215,14 @@ async def rotate_secret(
         strategy, secret = store.rotate_secret(strategy_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="strategy not found")
-    data = _with_url(request, strategy.to_public_dict(include_secret_hint=True))
+    runtime = await enrich_strategies_runtime([strategy])
+    data = _with_url(
+        request,
+        apply_runtime_enrichment(
+            strategy.to_public_dict(include_secret_hint=True),
+            runtime.get(strategy.strategy_id),
+        ),
+    )
     data["secret"] = secret
     return data
 

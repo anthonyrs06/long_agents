@@ -699,6 +699,9 @@ export interface WebhookStrategyInfo {
   connector_name: string;
   trading_pair: string;
   leverage: number;
+  /** Collateral / margin in quote USD. */
+  margin_quote: number;
+  /** Derived position size: margin_quote × leverage. */
   notional_quote: number;
   take_profit: number;
   stop_loss: number;
@@ -718,6 +721,11 @@ export interface WebhookStrategyInfo {
   webhook_url_with_secret?: string;
   /** Present on JWT CRUD responses when stored (create/rotate/list/get). */
   secret?: string;
+  /** Runtime enrichment from list/get. */
+  open_executor_count?: number;
+  open_executor_ids?: string[];
+  last_event_ts?: string | null;
+  open_lookup_error?: string | null;
 }
 
 export interface WebhookTradeEvent {
@@ -738,7 +746,7 @@ export interface WebhookStrategyCreate {
   connector_name: string;
   trading_pair: string;
   leverage: number;
-  notional_quote: number;
+  margin_quote: number;
   take_profit: number;
   stop_loss: number;
   trailing_stop: WebhookTrailingStop;
@@ -1443,7 +1451,10 @@ export const api = {
   // ── Webhook strategies ──
 
   listWebhookStrategies: () =>
-    apiFetch<{ strategies: WebhookStrategyInfo[] }>("/api/v1/webhook-strategies"),
+    apiFetch<{
+      strategies: WebhookStrategyInfo[];
+      broken?: { strategy_id: string; error: string }[];
+    }>("/api/v1/webhook-strategies"),
 
   getWebhookStrategy: (id: string) =>
     apiFetch<WebhookStrategyInfo>(`/api/v1/webhook-strategies/${encodeURIComponent(id)}`),

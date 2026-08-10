@@ -1,6 +1,4 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Copy, Check } from "lucide-react";
 
 import { api, type WebhookStrategyCreate, type WebhookStrategyInfo } from "@/lib/api";
 
@@ -13,7 +11,8 @@ export type StrategyFormState = {
   connector_name: string;
   trading_pair: string;
   leverage: number;
-  notional_quote: number;
+  /** Collateral / margin in quote USD (position = margin × leverage). */
+  margin_quote: number;
   /** UI percents */
   take_profit_pct: number;
   stop_loss_pct: number;
@@ -37,7 +36,7 @@ export function emptyForm(server: string): StrategyFormState {
     connector_name: "hyperliquid_perpetual",
     trading_pair: "BTC-USD",
     leverage: 10,
-    notional_quote: 100,
+    margin_quote: 10,
     take_profit_pct: 2,
     stop_loss_pct: 1,
     trailing_activation_pct: 1.5,
@@ -61,7 +60,7 @@ export function formFromStrategy(s: WebhookStrategyInfo): StrategyFormState {
     connector_name: s.connector_name,
     trading_pair: s.trading_pair,
     leverage: s.leverage,
-    notional_quote: s.notional_quote,
+    margin_quote: s.margin_quote ?? (s.notional_quote && s.leverage ? s.notional_quote / s.leverage : 10),
     take_profit_pct: s.take_profit * 100,
     stop_loss_pct: s.stop_loss * 100,
     trailing_activation_pct: s.trailing_stop.activation_price * 100,
@@ -85,7 +84,7 @@ export function formToPayload(form: StrategyFormState): WebhookStrategyCreate {
     connector_name: form.connector_name,
     trading_pair: form.trading_pair,
     leverage: form.leverage,
-    notional_quote: form.notional_quote,
+    margin_quote: form.margin_quote,
     take_profit: form.take_profit_pct / 100,
     stop_loss: form.stop_loss_pct / 100,
     trailing_stop: {
@@ -116,7 +115,7 @@ export function validateForm(form: StrategyFormState): string[] {
   if (!form.server) errors.push("Server is required");
   if (!form.trading_pair) errors.push("Trading pair is required");
   if (form.leverage < 1) errors.push("Leverage must be >= 1");
-  if (form.notional_quote <= 0) errors.push("Notional must be > 0");
+  if (form.margin_quote <= 0) errors.push("Margin must be > 0");
   if (form.take_profit_pct <= 0 || form.stop_loss_pct <= 0) {
     errors.push("Take profit and stop loss must be > 0");
   }
@@ -148,50 +147,21 @@ export function StrategyForm({
   form,
   setForm,
   isEdit,
-  webhookUrl,
-  sampleSecret,
+  showLifecycleToggles = true,
 }: {
   form: StrategyFormState;
   setForm: (f: StrategyFormState) => void;
   isEdit: boolean;
-  webhookUrl?: string;
-  sampleSecret?: string | null;
+  /** When false, Enable/Dry-run are managed by the page header. */
+  showLifecycleToggles?: boolean;
 }) {
   const { data: servers = [] } = useQuery({
     queryKey: ["servers"],
     queryFn: api.getServers,
   });
-  const [copied, setCopied] = useState<string | null>(null);
-
-  const sampleJson = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          action: "buy",
-          symbol: form.trading_pair.replace("-", ""),
-          price: "{{close}}",
-          alert_id: "{{timenow}}",
-          interval: "15",
-        },
-        null,
-        2,
-      ),
-    [form.trading_pair],
-  );
 
   const set = <K extends keyof StrategyFormState>(key: K, value: StrategyFormState[K]) =>
     setForm({ ...form, [key]: value });
-
-  const copy = async (key: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied(null), 1500);
-  };
-
-  const tvWebhookUrl =
-    webhookUrl && sampleSecret
-      ? `${webhookUrl}?secret=${encodeURIComponent(sampleSecret)}`
-      : webhookUrl;
 
   return (
     <div className="space-y-5">
@@ -218,24 +188,26 @@ export function StrategyForm({
             />
           </Field>
         </div>
-        <div className="flex flex-wrap gap-4 text-sm">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.enabled}
-              onChange={(e) => set("enabled", e.target.checked)}
-            />
-            Enabled
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.dry_run}
-              onChange={(e) => set("dry_run", e.target.checked)}
-            />
-            Dry run (log only, no live entry)
-          </label>
-        </div>
+        {showLifecycleToggles && (
+          <div className="flex flex-wrap gap-4 text-sm">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.enabled}
+                onChange={(e) => set("enabled", e.target.checked)}
+              />
+              Enabled
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.dry_run}
+                onChange={(e) => set("dry_run", e.target.checked)}
+              />
+              Dry run (log only, no live entry)
+            </label>
+          </div>
+        )}
       </section>
 
       <section className="space-y-2.5">
@@ -278,20 +250,23 @@ export function StrategyForm({
           Sizing & risk
         </h3>
         <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Margin (USD)">
+            <input
+              type="number"
+              step="0.01"
+              min={0}
+              className={inputClass}
+              value={form.margin_quote}
+              onChange={(e) => set("margin_quote", Number(e.target.value) || 0)}
+            />
+          </Field>
           <Field label="Leverage">
             <input
               type="number"
+              min={1}
               className={inputClass}
               value={form.leverage}
               onChange={(e) => set("leverage", Number(e.target.value) || 0)}
-            />
-          </Field>
-          <Field label="Notional (quote)">
-            <input
-              type="number"
-              className={inputClass}
-              value={form.notional_quote}
-              onChange={(e) => set("notional_quote", Number(e.target.value) || 0)}
             />
           </Field>
           <Field label="Max open positions">
@@ -322,6 +297,17 @@ export function StrategyForm({
             </select>
           </Field>
         </div>
+        <p className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-xs text-[var(--color-text-muted)]">
+          Position notional ≈{" "}
+          <span className="font-medium text-[var(--color-text)] tabular-nums">
+            $
+            {(Math.max(form.margin_quote, 0) * Math.max(form.leverage, 0)).toLocaleString(
+              undefined,
+              { maximumFractionDigits: 2 },
+            )}
+          </span>{" "}
+          (margin × leverage). Hyperliquid BTC typically requires ≥ $10 notional.
+        </p>
       </section>
 
       <section className="space-y-2.5">
@@ -413,75 +399,6 @@ export function StrategyForm({
           </label>
         </div>
       </section>
-
-      {(webhookUrl || sampleSecret || isEdit) && (
-        <section className="space-y-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
-            Webhook
-          </h3>
-          {tvWebhookUrl && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-[var(--color-text-muted)]">
-                  TradingView URL{sampleSecret ? " (includes secret)" : ""}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copy("url", tvWebhookUrl)}
-                  className="flex items-center gap-1 text-xs text-[var(--color-primary)]"
-                >
-                  {copied === "url" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  Copy
-                </button>
-              </div>
-              <code className="block break-all rounded bg-[var(--color-bg)] px-2 py-1.5 text-[11px]">
-                {tvWebhookUrl}
-              </code>
-            </div>
-          )}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--color-text-muted)]">Secret</span>
-              {sampleSecret && (
-                <button
-                  type="button"
-                  onClick={() => copy("secret", sampleSecret)}
-                  className="flex items-center gap-1 text-xs text-[var(--color-primary)]"
-                >
-                  {copied === "secret" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  Copy
-                </button>
-              )}
-            </div>
-            {sampleSecret ? (
-              <code className="block break-all rounded bg-[var(--color-bg)] px-2 py-1.5 text-[11px]">
-                {sampleSecret}
-              </code>
-            ) : (
-              <p className="rounded bg-[var(--color-bg)] px-2 py-1.5 text-[11px] text-[var(--color-text-muted)]">
-                Secret not stored for this strategy yet. Click <strong>Rotate secret</strong> once to
-                generate and show it here (updates TradingView).
-              </p>
-            )}
-          </div>
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--color-text-muted)]">TradingView alert message</span>
-              <button
-                type="button"
-                onClick={() => copy("json", sampleJson)}
-                className="flex items-center gap-1 text-xs text-[var(--color-primary)]"
-              >
-                {copied === "json" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                Copy
-              </button>
-            </div>
-            <pre className="overflow-x-auto rounded bg-[var(--color-bg)] px-2 py-1.5 text-[11px]">
-              {sampleJson}
-            </pre>
-          </div>
-        </section>
-      )}
     </div>
   );
 }

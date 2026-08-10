@@ -15,7 +15,7 @@ def _payload(**overrides):
         "connector_name": "hyperliquid_perpetual",
         "trading_pair": "BTC-USD",
         "leverage": 10,
-        "notional_quote": 100,
+        "margin_quote": 10,
         "take_profit": 0.02,
         "stop_loss": 0.01,
         "trailing_stop": {"activation_price": 0.015, "trailing_delta": 0.005},
@@ -62,7 +62,7 @@ def test_public_dict_includes_secret_for_ui():
         connector_name="hyperliquid_perpetual",
         trading_pair="BTC-USD",
         leverage=5,
-        notional_quote=50,
+        margin_quote=10,
         take_profit=0.02,
         stop_loss=0.01,
         trailing_stop=TrailingStop(0.015, 0.005),
@@ -71,4 +71,45 @@ def test_public_dict_includes_secret_for_ui():
     )
     pub = s.to_public_dict(include_secret_hint=True)
     assert pub["secret"] == "plain-secret-value"
+    assert pub["margin_quote"] == 10
+    assert pub["notional_quote"] == 50
     assert "secret_hash" not in pub
+
+
+def test_create_persists_margin_quote(tmp_path):
+    store = StrategyStore(tmp_path)
+    strategy, _ = store.create(_payload(margin_quote=1.0, leverage=30))
+    assert strategy.margin_quote == 1.0
+    assert strategy.notional_quote == 30.0
+    reloaded = store.get("tv_btc")
+    assert reloaded.margin_quote == 1.0
+    raw = (tmp_path / "tv_btc.yml").read_text(encoding="utf-8")
+    assert "margin_quote: 1.0" in raw
+
+
+def test_list_reports_broken_strategy_files(tmp_path):
+    store = StrategyStore(tmp_path)
+    store.create(_payload())
+    bad = tmp_path / "orphan_tv.yml"
+    bad.write_text("strategy_id: orphan_tv\nname: broken\n", encoding="utf-8")
+    ok, broken = store.list_with_errors()
+    assert [s.strategy_id for s in ok] == ["tv_btc"]
+    assert len(broken) == 1
+    assert broken[0].strategy_id == "orphan_tv"
+    assert broken[0].error
+
+
+def test_create_overwrites_unloadable_existing_file(tmp_path):
+    store = StrategyStore(tmp_path)
+    (tmp_path / "tv_btc.yml").write_text("strategy_id: tv_btc\nname: dead\n", encoding="utf-8")
+    strategy, secret = store.create(_payload())
+    assert strategy.strategy_id == "tv_btc"
+    assert secret
+    assert store.get("tv_btc").name == "BTC TV"
+
+
+def test_create_rejects_loadable_duplicate(tmp_path):
+    store = StrategyStore(tmp_path)
+    store.create(_payload())
+    with pytest.raises(FileExistsError):
+        store.create(_payload())

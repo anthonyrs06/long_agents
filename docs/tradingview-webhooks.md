@@ -60,7 +60,7 @@ TradingView cannot set custom headers — put the secret in the query string. Co
 
 1. Start Condor (`NGROK_AUTO=true`). Open **Webhooks** at `http://127.0.0.1:7777`.
 2. Click **Create strategy**.
-3. Configure market, sizing, TP/SL %, trailing activation/delta %, and **On opposite signal** (`close_and_flip` / `block` / `ignore`).
+3. Configure market, **margin (USD) + leverage** (position = margin × leverage), TP/SL %, trailing activation/delta %, and **On opposite signal** (`close_and_flip` / `block` / `ignore`).
 4. Leave **Dry run** on until you have verified alerts end-to-end.
 5. Save — **copy the secret immediately** (shown once). Copy the webhook URL (ngrok HTTPS base, **no** `:7777`).
 6. In TradingView, create an alert → Webhook URL = the copied URL with `?secret=...`. Put the JSON below in the alert message.
@@ -128,7 +128,7 @@ server: hummingbot-api
 connector_name: hyperliquid_perpetual
 trading_pair: BTC-USD
 leverage: 10
-notional_quote: 100
+margin_quote: 10          # collateral in quote USD; position notional = margin × leverage
 take_profit: 0.02
 stop_loss: 0.01
 trailing_stop:
@@ -146,5 +146,7 @@ context:
   order_book: true
   funding: true
 ```
+
+Sizing: set **margin** (quote USD) and **leverage**. Position notional is `margin_quote × leverage` (e.g. $1 margin at 30x → $30 notional). Legacy YAML with `notional_quote` is still loaded as `margin = notional / leverage`.
 
 Trailing take-profit is not available in Hummingbot — only trailing stop.

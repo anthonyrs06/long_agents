@@ -12,6 +12,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, type WebhookTradeEvent } from "@/lib/api";
+import { relativeTime } from "@/components/webhooks/strategyStatus";
 
 function sideLabel(side: WebhookTradeEvent["side"]): string {
   if (side === 1 || side === "1" || side === "long" || side === "buy") return "long";
@@ -26,7 +27,6 @@ function alertIdFrom(e: WebhookTradeEvent): string | undefined {
   return signal?.parsed?.alert_id;
 }
 
-/** Prefer TradingView body (signal.raw); else null if nothing useful. */
 function payloadForEvent(e: WebhookTradeEvent): { label: string; value: unknown } | null {
   const signal = e.signal as { raw?: unknown } | undefined;
   if (signal?.raw != null && typeof signal.raw === "object") {
@@ -38,7 +38,7 @@ function payloadForEvent(e: WebhookTradeEvent): { label: string; value: unknown 
   return null;
 }
 
-function describeEvent(e: WebhookTradeEvent): { title: string; detail: string } {
+export function describeEvent(e: WebhookTradeEvent): { title: string; detail: string } {
   const side = sideLabel(e.side);
   const sideBit = side ? ` ${side}` : "";
   const status = e.status != null ? String(e.status) : "";
@@ -159,9 +159,7 @@ function EventPayload({ event }: { event: WebhookTradeEvent }) {
     ? { label: "Full ledger event", value: event }
     : payload;
 
-  const jsonText = display
-    ? JSON.stringify(display.value, null, 2)
-    : null;
+  const jsonText = display ? JSON.stringify(display.value, null, 2) : null;
 
   const copy = async () => {
     if (!jsonText) return;
@@ -178,11 +176,7 @@ function EventPayload({ event }: { event: WebhookTradeEvent }) {
           onClick={() => setOpen((v) => !v)}
           className="flex items-center gap-0.5 text-[10px] font-medium text-[var(--color-primary)]"
         >
-          {open ? (
-            <ChevronDown className="h-3 w-3" />
-          ) : (
-            <ChevronRight className="h-3 w-3" />
-          )}
+          {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
           Payload
         </button>
         {open && jsonText && (
@@ -207,17 +201,14 @@ function EventPayload({ event }: { event: WebhookTradeEvent }) {
           </>
         )}
       </div>
-      {open && (
-        jsonText ? (
+      {open &&
+        (jsonText ? (
           <pre className="mt-1 max-h-48 overflow-auto rounded border border-[var(--color-border)]/60 bg-[var(--color-surface)] px-2 py-1.5 text-[10px] leading-relaxed text-[var(--color-text)]">
             {jsonText}
           </pre>
         ) : (
           <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
-            No request body stored on this event
-            {event.event === "entry_context" || event.event === "exit"
-              ? " (context/exit rows don’t keep the TradingView JSON — open the matching entry)."
-              : "."}{" "}
+            No request body stored on this event.{" "}
             <button
               type="button"
               onClick={() => setShowFullEvent(true)}
@@ -226,8 +217,7 @@ function EventPayload({ event }: { event: WebhookTradeEvent }) {
               View full ledger event
             </button>
           </p>
-        )
-      )}
+        ))}
     </div>
   );
 }
@@ -237,26 +227,40 @@ export function WebhookActivity({
   controllerId,
   tradingPair,
   dryRun,
+  isLive = false,
+  refetchIntervalMs,
+  webhookUrl,
 }: {
   strategyId: string;
   controllerId?: string;
   tradingPair?: string;
   dryRun?: boolean;
+  isLive?: boolean;
+  refetchIntervalMs?: number;
+  webhookUrl?: string;
 }) {
+  const interval = refetchIntervalMs ?? (isLive ? 5_000 : 30_000);
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["webhook-strategy-trades", strategyId],
     queryFn: () => api.listWebhookStrategyTrades(strategyId, 100),
     enabled: !!strategyId,
-    refetchInterval: 600_000,
+    refetchInterval: interval,
   });
 
   const events = data?.events ?? [];
+  const latest = events[0];
+  const latestDesc = latest ? describeEvent(latest) : null;
   const executorsHref = controllerId
     ? `/executors?controller=${encodeURIComponent(controllerId)}`
     : "/executors";
 
+  const copyUrl = async () => {
+    if (!webhookUrl) return;
+    await navigator.clipboard.writeText(webhookUrl);
+  };
+
   return (
-    <section className="mt-5 space-y-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+    <section className="space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
           Activity
@@ -275,37 +279,27 @@ export function WebhookActivity({
           Refresh
         </button>
       </div>
+
+      {latestDesc && latest && (
+        <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2">
+          <div className="text-[10px] uppercase tracking-wide text-[var(--color-text-muted)]">
+            Latest · {relativeTime(latest.ts ?? null)}
+          </div>
+          <p className="mt-0.5 text-sm font-medium text-[var(--color-text)]">{latestDesc.title}</p>
+          <p className="text-[11px] text-[var(--color-text-muted)]">{latestDesc.detail}</p>
+        </div>
+      )}
+
       <p className="text-[11px] text-[var(--color-text-muted)]">
-        What Condor did with each TradingView alert (auto-refresh every 10 min). Expand{" "}
-        <span className="text-[var(--color-text)]">Payload</span> to inspect the request JSON.
+        Auto-refresh every {Math.round(interval / 1000)}s
+        {isLive ? " while LIVE" : ""}. Expand Payload for the TradingView JSON.
       </p>
 
       <div className="rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)] px-2.5 py-2 text-[11px] text-[var(--color-text-muted)]">
         {dryRun ? (
           <p>
             <span className="font-medium text-[var(--color-primary)]">Dry run is on</span> — alerts
-            are logged here only; no Hummingbot position is opened. Turn dry run off, Save, then
-            check{" "}
-            <Link
-              to={executorsHref}
-              className="inline-flex items-center gap-0.5 text-[var(--color-primary)] hover:underline"
-            >
-              Executors
-              <ExternalLink className="h-3 w-3" />
-            </Link>{" "}
-            for live positions
-            {controllerId ? (
-              <>
-                {" "}
-                (filter controller <code className="text-[10px]">{controllerId}</code>)
-              </>
-            ) : null}
-            {tradingPair ? <> · pair {tradingPair}</> : null}.
-          </p>
-        ) : (
-          <p>
-            <span className="font-medium text-emerald-400">Live mode</span> — successful entries
-            create Hummingbot position executors. View / manage them in{" "}
+            are logged here only.{" "}
             <Link
               to={executorsHref}
               className="inline-flex items-center gap-0.5 text-[var(--color-primary)] hover:underline"
@@ -313,13 +307,19 @@ export function WebhookActivity({
               Executors
               <ExternalLink className="h-3 w-3" />
             </Link>
-            {controllerId ? (
-              <>
-                {" "}
-                filtered to <code className="text-[10px]">{controllerId}</code>
-              </>
-            ) : null}
-            {tradingPair ? <> · {tradingPair}</> : null}.
+          </p>
+        ) : (
+          <p>
+            <span className="font-medium text-emerald-400">Live mode</span> — entries create
+            Hummingbot executors.{" "}
+            <Link
+              to={executorsHref}
+              className="inline-flex items-center gap-0.5 text-[var(--color-primary)] hover:underline"
+            >
+              Executors
+              <ExternalLink className="h-3 w-3" />
+            </Link>
+            {tradingPair ? <> · {tradingPair}</> : null}
           </p>
         )}
       </div>
@@ -329,11 +329,25 @@ export function WebhookActivity({
           <Loader2 className="h-4 w-4 animate-spin" />
         </div>
       ) : events.length === 0 ? (
-        <p className="rounded bg-[var(--color-bg)] px-2 py-3 text-center text-[11px] text-[var(--color-text-muted)]">
-          No webhook events yet — fire a TradingView alert or curl the webhook URL.
-        </p>
+        <div className="space-y-2 rounded bg-[var(--color-bg)] px-2 py-6 text-center text-[11px] text-[var(--color-text-muted)]">
+          <p>
+            {isLive
+              ? "Waiting for the next alert…"
+              : "No webhook events yet — fire a TradingView alert or curl the webhook URL."}
+          </p>
+          {webhookUrl && (
+            <button
+              type="button"
+              onClick={copyUrl}
+              className="inline-flex items-center gap-1 text-[var(--color-primary)] hover:underline"
+            >
+              <Copy className="h-3 w-3" />
+              Copy webhook URL
+            </button>
+          )}
+        </div>
       ) : (
-        <ul className="max-h-96 space-y-2 overflow-y-auto">
+        <ul className="max-h-[min(28rem,55vh)] space-y-2 overflow-y-auto">
           {events.map((e, i) => {
             const { title, detail } = describeEvent(e);
             const badge = statusBadge(e);
@@ -348,9 +362,7 @@ export function WebhookActivity({
                     {e.ts ? new Date(e.ts).toLocaleString() : "—"}
                   </span>
                   {badge && (
-                    <span className={`rounded px-1.5 py-0.5 ${badge.className}`}>
-                      {badge.label}
-                    </span>
+                    <span className={`rounded px-1.5 py-0.5 ${badge.className}`}>{badge.label}</span>
                   )}
                 </div>
                 <p className="mt-1 font-medium text-[var(--color-text)]">{title}</p>

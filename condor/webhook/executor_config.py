@@ -16,6 +16,7 @@ def build_position_executor_config(
     validate_strategy(strategy)
     if mid_price <= 0:
         raise ValueError("mid_price must be > 0")
+    # Position notional = margin × leverage (same as trading-agent sizing).
     amount = round(strategy.notional_quote / mid_price, 6)
     tbc: dict[str, Any] = {
         "stop_loss": float(strategy.stop_loss),

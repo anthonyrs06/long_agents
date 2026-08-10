@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,12 @@ def default_strategies_dir() -> Path:
     return Path("config") / "webhook_strategies"
 
 
+@dataclass(frozen=True)
+class BrokenStrategy:
+    strategy_id: str
+    error: str
+
+
 class StrategyStore:
     def __init__(self, directory: Path | None = None) -> None:
         self.directory = directory or default_strategies_dir()
@@ -24,13 +31,19 @@ class StrategyStore:
         return self.directory / f"{strategy_id}.yml"
 
     def list(self) -> list[WebhookStrategy]:
-        out: list[WebhookStrategy] = []
+        ok, _broken = self.list_with_errors()
+        return ok
+
+    def list_with_errors(self) -> tuple[list[WebhookStrategy], list[BrokenStrategy]]:
+        ok: list[WebhookStrategy] = []
+        broken: list[BrokenStrategy] = []
         for path in sorted(self.directory.glob("*.yml")):
+            sid = path.stem
             try:
-                out.append(self.get(path.stem))
-            except Exception:
-                continue
-        return out
+                ok.append(self.get(sid))
+            except Exception as e:
+                broken.append(BrokenStrategy(strategy_id=sid, error=str(e)))
+        return ok, broken
 
     def get(self, strategy_id: str) -> WebhookStrategy:
         path = self._path(strategy_id)
@@ -41,6 +54,15 @@ class StrategyStore:
 
     def exists(self, strategy_id: str) -> bool:
         return self._path(strategy_id).exists()
+
+    def is_loadable(self, strategy_id: str) -> bool:
+        if not self.exists(strategy_id):
+            return False
+        try:
+            self.get(strategy_id)
+            return True
+        except Exception:
+            return False
 
     def save(self, strategy: WebhookStrategy) -> WebhookStrategy:
         validate_strategy(strategy)
@@ -56,7 +78,10 @@ class StrategyStore:
         if not strategy_id:
             raise ValueError("strategy_id is required")
         if self.exists(strategy_id):
-            raise FileExistsError(strategy_id)
+            if self.is_loadable(strategy_id):
+                raise FileExistsError(strategy_id)
+            # Orphan / unloadable YAML still blocks the id — recreate in place.
+            self._path(strategy_id).unlink(missing_ok=True)
         secret = generate_secret()
         payload = dict(data)
         payload["strategy_id"] = strategy_id

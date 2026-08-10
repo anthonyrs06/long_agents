@@ -204,6 +204,7 @@ class WebhookEntryService:
                 "trailing_stop": strategy.trailing_stop.to_dict(),
             },
             "sizing": {
+                "margin_quote": strategy.margin_quote,
                 "notional_quote": strategy.notional_quote,
                 "amount": cfg["amount"],
                 "leverage": strategy.leverage,
