@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/lib/auth";
 import type { BotsPageResponse, ControllerInfo, ControllerPerformanceHistoryResponse, ControllerPerformanceSnapshot } from "@/lib/api";
 import { candleStore } from "@/lib/candle-store";
+import { applyLiveExecutorSnapshot } from "@/lib/formatters";
 import { CondorWebSocket } from "@/lib/websocket";
 
 /**
@@ -117,19 +118,17 @@ export function useCondorWebSocket(
             }
           }
         }
-        const execs = data as unknown[];
+        const execs = data as { id: string; status: string }[];
         if (Array.isArray(execs)) {
           queryClient.setQueryData(
-            ["executors-infinite", server, ""],
-            (old: { pages?: { executors: unknown[]; next_cursor: string | null }[]; pageParams?: unknown[] } | undefined) => {
+            ["executors-infinite", server],
+            (old: { pages?: { executors: { id: string; status: string }[]; next_cursor: string | null }[]; pageParams?: unknown[] } | undefined) => {
               if (!old?.pages?.length) return old;
-              const firstPage = old.pages[0];
-              const limit = firstPage.executors.length || 50;
-              const nextFirst = {
-                ...firstPage,
-                executors: execs.slice(0, limit),
+              const limit = old.pages[0].executors.length || 50;
+              return {
+                ...old,
+                pages: applyLiveExecutorSnapshot(old.pages, execs, limit),
               };
-              return { ...old, pages: [nextFirst, ...old.pages.slice(1)] };
             },
           );
         }

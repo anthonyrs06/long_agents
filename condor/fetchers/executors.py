@@ -1,9 +1,15 @@
 """Fetch and manage executors via Hummingbot API."""
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_TERMINATED_STATUSES = frozenset(
+    {"terminated", "completed", "failed", "stopped", "closed"}
+)
+_LIVE_STATUSES = frozenset({"running", "active", "stopping", "shutting_down"})
 
 # Safety cap to avoid runaway pagination loops
 MAX_EXECUTORS_FETCH = 5000
@@ -135,10 +141,50 @@ async def create_executor(
         return {"status": "error", "message": str(e)}
 
 
+def _raw_executor_id(ex: Dict[str, Any] | None) -> str:
+    if not isinstance(ex, dict):
+        return ""
+    return str(ex.get("id") or ex.get("executor_id") or "")
+
+
+def executor_is_active(ex: Dict[str, Any] | None) -> bool:
+    """True only when Hummingbot still considers the manager live."""
+    if not isinstance(ex, dict):
+        return False
+    if ex.get("is_active") is False:
+        return False
+    status = str(ex.get("status") or "").lower()
+    if status in _TERMINATED_STATUSES:
+        return False
+    if status in _LIVE_STATUSES:
+        return True
+    return bool(ex.get("is_active") is True)
+
+
+async def resolve_executor_id(client, executor_id: str) -> str:
+    """Resolve a UI prefix (first 8 chars) to the unique full Hummingbot id."""
+    eid = str(executor_id or "")
+    if not eid:
+        return eid
+    detail = await get_executor_detail(client, eid)
+    found = _raw_executor_id(detail)
+    if found:
+        return found
+    if len(eid) >= 32:
+        return eid
+    items = await fetch_all_executors(client)
+    matches = [
+        ex for ex in items if isinstance(ex, dict) and _raw_executor_id(ex).startswith(eid)
+    ]
+    if len(matches) == 1:
+        return _raw_executor_id(matches[0])
+    return eid
+
+
 async def stop_executor(
     client, executor_id: str, keep_position: bool = False
 ) -> Dict[str, Any]:
-    """Stop a running executor."""
+    """Stop a running executor. 404 / already-gone is success."""
     try:
         return await client.executors.stop_executor(
             executor_id=executor_id, keep_position=keep_position
@@ -147,12 +193,46 @@ async def stop_executor(
         logger.error("Error stopping executor: %s", e, exc_info=True)
         error_str = str(e)
         if "404" in error_str and "not found" in error_str.lower():
-            return {"status": "error", "message": "Executor not found (may have already stopped or expired)"}
+            return {
+                "status": "ok",
+                "already_stopped": True,
+                "message": "Executor not found (may have already stopped or expired)",
+            }
         elif "403" in error_str:
             return {"status": "error", "message": "Permission denied - cannot stop this executor"}
         elif "400" in error_str:
             return {"status": "error", "message": "Bad request - executor may be in invalid state"}
         return {"status": "error", "message": error_str}
+
+
+async def ensure_executor_stopped(
+    client,
+    executor_id: str,
+    keep_position: bool = False,
+    attempts: int = 5,
+    delay_sec: float = 0.4,
+) -> Dict[str, Any]:
+    """Stop and retry until the executor is no longer Active.
+
+    ``early_stop(keep_position=False)`` can hang on a stuck hedge (HL already
+    flat). After a few tries, fall back to ``keep_position=True`` so the
+    manager dies without waiting on a close fill.
+    """
+    eid = await resolve_executor_id(client, executor_id)
+    keep = keep_position
+    last: Dict[str, Any] = {"status": "error", "message": "no_stop_attempted"}
+    for i in range(max(1, int(attempts))):
+        last = await stop_executor(client, eid, keep_position=keep)
+        detail = await get_executor_detail(client, eid)
+        if not executor_is_active(detail):
+            if isinstance(last, dict) and str(last.get("status") or "").lower() == "error":
+                return {"status": "ok", "already_stopped": True, "result": last}
+            return last if isinstance(last, dict) else {"status": "ok", "result": last}
+        if i >= int(attempts) - 2:
+            keep = True
+        if delay_sec:
+            await asyncio.sleep(delay_sec)
+    return last if isinstance(last, dict) else {"status": "error", "message": "still_active"}
 
 
 async def get_executor_detail(client, executor_id: str) -> Optional[Dict[str, Any]]:

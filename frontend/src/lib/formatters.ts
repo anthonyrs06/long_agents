@@ -73,6 +73,30 @@ export function formatPct(val: number): string {
   return (val >= 0 ? "+" : "") + (val * 100).toFixed(2) + "%";
 }
 
-export function isExecutorActive(status: string) {
-  return status === "active" || status === "running";
+const INACTIVE_EXECUTOR = new Set(["terminated", "completed", "failed", "stopped", "closed"]);
+const LIVE_EXECUTOR = new Set(["active", "running", "stopping", "shutting_down"]);
+
+export function isExecutorActive(status: string, isActive?: boolean) {
+  const s = (status || "").toLowerCase();
+  if (isActive === false || INACTIVE_EXECUTOR.has(s)) return false;
+  return LIVE_EXECUTOR.has(s) || isActive === true;
+}
+
+export function applyLiveExecutorSnapshot<T extends { id: string; status: string }>(
+  pages: { executors: T[] }[],
+  live: T[],
+  pageLimit: number,
+): { executors: T[] }[] {
+  const liveIds = new Set(live.map((e) => e.id));
+  const first = {
+    ...(pages[0] ?? { executors: [] as T[] }),
+    executors: live.slice(0, pageLimit),
+  };
+  const rest = pages.slice(1).map((p) => ({
+    ...p,
+    executors: p.executors.map((ex) =>
+      liveIds.has(ex.id) || !isExecutorActive(ex.status) ? ex : { ...ex, status: "terminated" },
+    ),
+  }));
+  return [first, ...rest];
 }

@@ -1,35 +1,28 @@
 import { Check, Copy, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { sampleAlertJson } from "@/lib/chart-interval";
+
 export function WebhookSetupPanel({
   webhookUrl,
   secret,
   tradingPair,
+  chartInterval,
   onRotate,
   rotatePending,
 }: {
   webhookUrl?: string;
   secret?: string | null;
   tradingPair: string;
+  chartInterval?: string;
   onRotate?: () => void;
   rotatePending?: boolean;
 }) {
   const [copied, setCopied] = useState<string | null>(null);
 
   const sampleJson = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          action: "buy",
-          symbol: tradingPair.replace("-", ""),
-          price: "{{close}}",
-          alert_id: "{{timenow}}",
-          interval: "15",
-        },
-        null,
-        2,
-      ),
-    [tradingPair],
+    () => sampleAlertJson(tradingPair, chartInterval || "15"),
+    [tradingPair, chartInterval],
   );
 
   const tvWebhookUrl =

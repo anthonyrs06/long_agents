@@ -709,8 +709,12 @@ export interface WebhookStrategyInfo {
   controller_id: string;
   time_limit_sec: number | null;
   on_opposite_signal: "close_and_flip" | "block" | "ignore";
+  /** hl_native (default) = OPEN is reverse; sequential = wait HL flat. */
+  flip_mode?: "sequential" | "hl_native";
   max_open_positions: number;
   cooldown_sec: number;
+  /** TradingView {{interval}} token: 1, 3, 15, 60, D, … */
+  chart_interval?: string;
   enabled: boolean;
   dry_run: boolean;
   account_name: string;
@@ -736,7 +740,19 @@ export interface WebhookTradeEvent {
   alert_id?: string;
   executor_id?: string | null;
   trade_id?: string;
+  request_id?: string;
+  state?: string;
+  retry_count?: number;
+  terminal_error?: string | null;
   [key: string]: unknown;
+}
+
+export interface WebhookQueueStatus {
+  pending_count: number;
+  processing_count: number;
+  retry_count: number;
+  dead_letter_count: number;
+  oldest_queued_age_sec: number | null;
 }
 
 export interface WebhookStrategyCreate {
@@ -752,8 +768,10 @@ export interface WebhookStrategyCreate {
   trailing_stop: WebhookTrailingStop;
   time_limit_sec?: number | null;
   on_opposite_signal?: "close_and_flip" | "block" | "ignore";
+  flip_mode?: "sequential" | "hl_native";
   max_open_positions?: number;
   cooldown_sec?: number;
+  chart_interval?: string;
   enabled?: boolean;
   dry_run?: boolean;
   account_name?: string;
@@ -995,7 +1013,7 @@ export const api = {
 
   stopExecutor: (server: string, executorId: string, keepPosition = false) =>
     apiFetch<{ status: string; result: unknown }>(
-      `/api/v1/servers/${server}/executors/${executorId}/stop?keep_position=${keepPosition}`,
+      `/api/v1/servers/${server}/executors/${encodeURIComponent(executorId)}/stop?keep_position=${keepPosition}`,
       { method: "POST" },
     ),
 
@@ -1478,9 +1496,29 @@ export const api = {
     ),
 
   listWebhookStrategyTrades: (id: string, limit = 100) =>
-    apiFetch<{ strategy_id: string; events: WebhookTradeEvent[] }>(
+    apiFetch<{ strategy_id: string; events: WebhookTradeEvent[]; queue?: WebhookQueueStatus }>(
       `/api/v1/webhook-strategies/${encodeURIComponent(id)}/trades?limit=${limit}`,
     ),
+
+  retryWebhookAlert: (strategyId: string, requestId: string) =>
+    apiFetch<{ ok: boolean; request_id: string }>(
+      `/api/v1/webhook-strategies/${encodeURIComponent(strategyId)}/alerts/${encodeURIComponent(requestId)}/retry`,
+      { method: "POST" },
+    ),
+
+  getWebhookQueueStatus: (strategyId?: string) => {
+    const qs = strategyId
+      ? `?strategy_id=${encodeURIComponent(strategyId)}`
+      : "";
+    return apiFetch<WebhookQueueStatus>(`/api/v1/webhook-strategies/queue-status${qs}`);
+  },
+
+  getWebhookHealthReady: () =>
+    apiFetch<{
+      status: string;
+      checks?: Record<string, boolean>;
+      reasons?: string[];
+    }>("/api/v1/webhooks/health/ready"),
 
   deleteWebhookStrategy: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/webhook-strategies/${encodeURIComponent(id)}`, {

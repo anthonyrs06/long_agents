@@ -14,6 +14,7 @@ from utils.ngrok_tunnel import (
     ensure_ngrok_web_url,
     is_tunnel_healthy,
     parse_public_url,
+    require_reserved_domain,
     restart_ngrok_if_needed,
     stop_ngrok,
     wait_for_public_url,
@@ -79,14 +80,44 @@ def test_wait_for_public_url_timeout():
             wait_for_public_url(timeout=0.05, poll_interval=0.01)
 
 
+def test_require_reserved_domain_returns_domain(monkeypatch):
+    monkeypatch.setenv("NGROK_DOMAIN", "foo.ngrok-free.app")
+    monkeypatch.delenv("NGROK_ALLOW_EPHEMERAL", raising=False)
+    assert require_reserved_domain() == "foo.ngrok-free.app"
+
+
+def test_require_reserved_domain_raises_without_domain_or_escape(monkeypatch):
+    monkeypatch.delenv("NGROK_DOMAIN", raising=False)
+    monkeypatch.delenv("NGROK_ALLOW_EPHEMERAL", raising=False)
+    with pytest.raises(RuntimeError, match="NGROK_DOMAIN"):
+        require_reserved_domain()
+
+
+def test_require_reserved_domain_allows_ephemeral_escape(monkeypatch, caplog):
+    monkeypatch.delenv("NGROK_DOMAIN", raising=False)
+    monkeypatch.setenv("NGROK_ALLOW_EPHEMERAL", "true")
+    with caplog.at_level("WARNING"):
+        assert require_reserved_domain() is None
+    assert any("NGROK_ALLOW_EPHEMERAL" in r.message for r in caplog.records)
+
+
 def test_ensure_disabled_returns_none(monkeypatch):
     monkeypatch.delenv("NGROK_AUTO", raising=False)
     monkeypatch.setenv("NGROK_AUTO", "false")
     assert ensure_ngrok_web_url(7777) is None
 
 
+def test_ensure_requires_reserved_domain(monkeypatch):
+    monkeypatch.setenv("NGROK_AUTO", "true")
+    monkeypatch.delenv("NGROK_DOMAIN", raising=False)
+    monkeypatch.delenv("NGROK_ALLOW_EPHEMERAL", raising=False)
+    with pytest.raises(RuntimeError, match="NGROK_DOMAIN"):
+        ensure_ngrok_web_url(7777)
+
+
 def test_ensure_sets_web_url(monkeypatch):
     monkeypatch.setenv("NGROK_AUTO", "true")
+    monkeypatch.setenv("NGROK_ALLOW_EPHEMERAL", "true")
     monkeypatch.delenv("NGROK_DOMAIN", raising=False)
     monkeypatch.delenv("WEB_URL", raising=False)
 
@@ -108,8 +139,35 @@ def test_ensure_sets_web_url(monkeypatch):
     assert os.environ["WEB_URL"] == "https://auto.ngrok-free.app"
 
 
+def test_ensure_sets_web_url_with_reserved_domain(monkeypatch):
+    monkeypatch.setenv("NGROK_AUTO", "true")
+    monkeypatch.setenv("NGROK_DOMAIN", "stable.ngrok-free.app")
+    monkeypatch.delenv("NGROK_ALLOW_EPHEMERAL", raising=False)
+    monkeypatch.delenv("WEB_URL", raising=False)
+
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    fake_proc.stderr = None
+
+    with (
+        patch("utils.ngrok_tunnel.shutil.which", return_value="/usr/local/bin/ngrok"),
+        patch("utils.ngrok_tunnel.subprocess.Popen", return_value=fake_proc) as popen,
+        patch(
+            "utils.ngrok_tunnel.wait_for_public_url",
+            return_value="https://stable.ngrok-free.app",
+        ),
+    ):
+        url = ensure_ngrok_web_url(7777)
+
+    assert url == "https://stable.ngrok-free.app"
+    assert os.environ["WEB_URL"] == "https://stable.ngrok-free.app"
+    cmd = popen.call_args[0][0]
+    assert "--url=stable.ngrok-free.app" in cmd
+
+
 def test_ensure_missing_binary_raises(monkeypatch):
     monkeypatch.setenv("NGROK_AUTO", "true")
+    monkeypatch.setenv("NGROK_DOMAIN", "foo.ngrok-free.app")
     with patch("utils.ngrok_tunnel.shutil.which", return_value=None):
         with pytest.raises(RuntimeError, match="ngrok not found"):
             ensure_ngrok_web_url(7777)
@@ -162,6 +220,7 @@ def test_restart_ngrok_if_needed_noop_when_healthy(monkeypatch):
 
 def test_restart_ngrok_if_needed_restarts(monkeypatch):
     monkeypatch.setenv("NGROK_AUTO", "true")
+    monkeypatch.setenv("NGROK_ALLOW_EPHEMERAL", "true")
     monkeypatch.delenv("NGROK_DOMAIN", raising=False)
     dead = MagicMock()
     dead.poll.return_value = 1
@@ -186,3 +245,17 @@ def test_restart_ngrok_if_needed_restarts(monkeypatch):
     stop.assert_called()
     start.assert_called_once_with(7777, domain=None)
     ngrok_tunnel._proc = None
+
+
+def test_dev_reload_env_defaults_false(monkeypatch):
+    """CONDOR_DEV_RELOAD must be explicitly truthy; default is off (production-safe)."""
+    from main import _dev_reload_enabled
+
+    monkeypatch.delenv("CONDOR_DEV_RELOAD", raising=False)
+    assert _dev_reload_enabled() is False
+    monkeypatch.setenv("CONDOR_DEV_RELOAD", "false")
+    assert _dev_reload_enabled() is False
+    monkeypatch.setenv("CONDOR_DEV_RELOAD", "true")
+    assert _dev_reload_enabled() is True
+    monkeypatch.setenv("CONDOR_DEV_RELOAD", "1")
+    assert _dev_reload_enabled() is True

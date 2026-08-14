@@ -8,6 +8,7 @@ import {
   computeMultiOverlays,
   getExecutorColor,
   getOverlayTimeRange,
+  overlayScalePrices,
   type ExecutorOverlay,
 } from "@/lib/executor-overlays";
 import { getThemeColors, pnlHexColor, sideColor } from "@/lib/theme-colors";
@@ -58,6 +59,14 @@ interface GridVerticalLine {
   color: string;
 }
 
+interface TrailFillRect {
+  startTime: number;
+  endTime: number;
+  topPrice: number;
+  bottomPrice: number;
+  armed: boolean;
+}
+
 /** Parse snapshot timestamp string to unix seconds */
 function parseSnapshotTs(ts: string): number {
   // Handle formats like "2024-01-15 14:30:22" or ISO
@@ -85,15 +94,14 @@ export function ExecutorChart({
   const chartRef = useRef<import("lightweight-charts").IChartApi | null>(null);
   const seriesRef = useRef<import("lightweight-charts").ISeriesApi<"Candlestick"> | null>(null);
   const segmentSeriesRef = useRef<import("lightweight-charts").ISeriesApi<"Line">[]>([]);
+  const priceLinesRef = useRef<import("lightweight-charts").IPriceLine[]>([]);
   const gridVerticalLinesRef = useRef<GridVerticalLine[]>([]);
+  const trailFillRef = useRef<TrailFillRect | null>(null);
+  const extraScalePricesRef = useRef<number[]>([]);
   const overlaysRef = useRef<ExecutorOverlay[]>([]);
   const initializedRef = useRef(false);
+  const candleRangeRef = useRef<{ t0: number; tN: number } | null>(null);
   const [chartReady, setChartReady] = useState(false);
-
-  // Compute overlays
-  const overlays = useMemo(() => computeMultiOverlays(executors), [executors]);
-  overlaysRef.current = overlays;
-  const timeRange = useMemo(() => getOverlayTimeRange(overlays), [overlays]);
 
   // Determine if any executor is active (for WS subscription)
   const hasActive = executors.some((ex) => isActive(ex.status));
@@ -102,17 +110,79 @@ export function ExecutorChart({
   const channels = useMemo(() => [] as string[], []);
   useCondorWebSocket(channels, server);
 
+  // Base overlays for time-range (without candles); refined overlays after candles load.
+  const baseOverlays = useMemo(() => computeMultiOverlays(executors), [executors]);
+  const timeRange = useMemo(() => getOverlayTimeRange(baseOverlays), [baseOverlays]);
+
   // Pad time range for candle fetch
   const paddingSeconds = 1800;
   const startTime = Math.floor(timeRange.start - paddingSeconds);
   const endTime = Math.ceil(timeRange.end + paddingSeconds);
 
   const { data: candles, isLoading, isError } = useQuery({
-    queryKey: ["candles", server, connector, tradingPair, interval],
+    queryKey: ["candles", server, connector, tradingPair, interval, startTime, endTime],
     queryFn: () => api.getCandles(server, connector, tradingPair, interval, 5000, startTime, endTime),
     enabled: !!server && !!connector && !!tradingPair,
     retry: 1,
   });
+
+  const overlayCandles = useMemo(
+    () =>
+      (candles ?? []).map((c) => ({
+        time: c.timestamp > 1e12 ? Math.floor(c.timestamp / 1000) : c.timestamp,
+        high: c.high,
+        low: c.low,
+      })),
+    [candles],
+  );
+
+  const overlays = useMemo(
+    () => computeMultiOverlays(executors, overlayCandles),
+    [executors, overlayCandles],
+  );
+  overlaysRef.current = overlays;
+
+  const trailingBadge = useMemo(() => {
+    if (overlays.length !== 1) return null;
+    const tw = overlays[0].trailWindow;
+    if (!tw) return null;
+    if (tw.armed) return { label: "Trailing armed", armed: true as const };
+    const need = Math.max(tw.activationPct - overlays[0].pnlPct, 0) * 100;
+    const lev = Number((overlays[0].config || {}).leverage || 0);
+    const marginHint =
+      lev > 0 ? ` ≈ ${(need * lev).toFixed(1)}% margin` : "";
+    return {
+      label: `Waiting to arm (need ${need.toFixed(2)}% price${marginHint})`,
+      armed: false as const,
+    };
+  }, [overlays]);
+
+  const pnlVsTpLabel = useMemo(() => {
+    if (overlays.length !== 1) return null;
+    const o = overlays[0];
+    const cfg = o.config || {};
+    const tbc = (() => {
+      const raw = cfg.triple_barrier_config;
+      if (!raw) return {};
+      if (typeof raw === "string") {
+        try {
+          return JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      }
+      return typeof raw === "object" && raw ? (raw as Record<string, unknown>) : {};
+    })();
+    const tp = Number(tbc.take_profit ?? cfg.take_profit);
+    const live = `${o.pnlPct >= 0 ? "+" : ""}${(o.pnlPct * 100).toFixed(2)}%`;
+    if (!(tp > 0) || tp === -1) return live;
+    const lev = Number(cfg.leverage || 0);
+    const margin =
+      lev > 0
+        ? ` · ${(o.pnlPct * lev * 100).toFixed(1)}% / ${(tp * lev * 100).toFixed(0)}% margin`
+        : "";
+    return `${live} / TP ${(tp * 100).toFixed(2)}%${margin}`;
+  }, [overlays]);
 
   // Initialize chart
   useEffect(() => {
@@ -151,6 +221,24 @@ export function ExecutorChart({
         wickUpColor: colors.up,
         wickDownColor: colors.down,
         borderVisible: false,
+        autoscaleInfoProvider: (original) => {
+          const res = original();
+          const extras = extraScalePricesRef.current;
+          if (extras.length === 0) return res;
+          const usable = extras.filter((p) => Number.isFinite(p) && p > 0);
+          if (usable.length === 0) return res;
+          let min = res?.priceRange?.minValue ?? Math.min(...usable);
+          let max = res?.priceRange?.maxValue ?? Math.max(...usable);
+          for (const p of usable) {
+            min = Math.min(min, p);
+            max = Math.max(max, p);
+          }
+          const pad = Math.max((max - min) * 0.04, (max - min) === 0 ? 1 : 0);
+          return {
+            ...(res ?? {}),
+            priceRange: { minValue: min - pad, maxValue: max + pad },
+          };
+        },
       });
       seriesRef.current = series;
 
@@ -280,9 +368,30 @@ export function ExecutorChart({
         else if (cfg.amount != null && Number(cfg.amount) > 0) addRow("Amount", String(cfg.amount));
 
         const tp = Number(tripleBarrier.take_profit || cfg.take_profit);
-        if (tp > 0 && tp !== -1) addRow("Take Profit", `${(tp * 100).toFixed(2)}%`, getThemeColors().green);
-        const sl = Number(cfg.stop_loss);
+        if (tp > 0 && tp !== -1) {
+          const livePct = `${o.pnlPct >= 0 ? "+" : ""}${(o.pnlPct * 100).toFixed(2)}%`;
+          addRow("PnL / TP", `${livePct} / ${(tp * 100).toFixed(2)}% price`, pnlHexColor(o.pnlPct));
+          const lev = Number(cfg.leverage || 0);
+          if (lev > 0) {
+            addRow(
+              "vs TP (margin)",
+              `${(o.pnlPct * lev * 100).toFixed(1)}% / ${(tp * lev * 100).toFixed(0)}% @${lev}×`,
+            );
+          }
+        }
+        const sl = Number(tripleBarrier.stop_loss ?? cfg.stop_loss);
         if (sl > 0 && sl !== -1) addRow("Stop Loss", `${(sl * 100).toFixed(2)}%`, getThemeColors().red);
+        if (o.trailWindow) {
+          const tw = o.trailWindow;
+          addRow(
+            "Trailing",
+            tw.armed ? "Armed" : "Waiting",
+            tw.armed ? "#f59e0b" : textMuted,
+          );
+          addRow("TS arm", `${(tw.activationPct * 100).toFixed(2)}% price`);
+          addRow("TS delta", `${(tw.deltaPct * 100).toFixed(2)}% price`);
+          addRow("Trail close ≈", fmtPrice(tw.trailClosePrice), "#f59e0b");
+        }
 
         tooltip.innerHTML = `
           <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
@@ -324,36 +433,33 @@ export function ExecutorChart({
         tooltip.style.top = `${top}px`;
       });
 
-      // Draw vertical lines for grid boxes on a canvas overlay
+      // Draw trail fill + vertical edges on a canvas overlay
       const drawVerticalLines = () => {
         const lines = gridVerticalLinesRef.current;
+        const fill = trailFillRef.current;
         const chartEl = containerRef.current;
         if (!chartEl) return;
 
-        // If no lines, clear the overlay canvas if it exists
-        if (!lines.length) {
-          const existing = chartEl.querySelector<HTMLCanvasElement>(".grid-vlines-canvas");
+        const existing = chartEl.querySelector<HTMLCanvasElement>(".grid-vlines-canvas");
+        if (!lines.length && !fill) {
           if (existing) {
             const ctx2 = existing.getContext("2d");
             if (ctx2) ctx2.clearRect(0, 0, existing.width, existing.height);
           }
           return;
         }
-        // lightweight-charts renders into a canvas inside the container
         const sourceCanvas = chartEl.querySelector("canvas");
         if (!sourceCanvas) return;
 
-        // Get or create overlay canvas
-        let overlay = chartEl.querySelector<HTMLCanvasElement>(".grid-vlines-canvas");
+        let overlay = existing;
         if (!overlay) {
           overlay = document.createElement("canvas");
           overlay.className = "grid-vlines-canvas";
           overlay.style.position = "absolute";
-          overlay.style.top = "0";
           overlay.style.left = "0";
+          overlay.style.top = "0";
           overlay.style.pointerEvents = "none";
           overlay.style.zIndex = "3";
-          chartEl.style.position = "relative";
           chartEl.appendChild(overlay);
         }
 
@@ -367,10 +473,31 @@ export function ExecutorChart({
 
         const ctx = overlay.getContext("2d");
         if (!ctx) return;
-        ctx.scale(dpr, dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, w, h);
 
         const ts = chart.timeScale();
+
+        if (fill) {
+          const x1 = ts.timeToCoordinate(fill.startTime as import("lightweight-charts").UTCTimestamp);
+          const x2 = ts.timeToCoordinate(fill.endTime as import("lightweight-charts").UTCTimestamp);
+          const yTop = series.priceToCoordinate(fill.topPrice);
+          const yBottom = series.priceToCoordinate(fill.bottomPrice);
+          if (x1 !== null && x2 !== null && yTop !== null && yBottom !== null) {
+            const left = Math.min(x1, x2);
+            const width = Math.max(Math.abs(x2 - x1), 4);
+            const top = Math.min(yTop, yBottom);
+            const height = Math.max(Math.abs(yBottom - yTop), 2);
+            ctx.fillStyle = fill.armed ? "rgba(245, 158, 11, 0.22)" : "rgba(245, 158, 11, 0.12)";
+            ctx.strokeStyle = fill.armed ? "rgba(245, 158, 11, 0.85)" : "rgba(245, 158, 11, 0.55)";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.rect(left, top, width, height);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+
         for (const line of lines) {
           const x = ts.timeToCoordinate(line.time as import("lightweight-charts").UTCTimestamp);
           if (x === null) continue;
@@ -420,6 +547,12 @@ export function ExecutorChart({
       };
     });
     seriesRef.current.setData(mapped);
+    if (mapped.length >= 2) {
+      candleRangeRef.current = {
+        t0: mapped[0].time as number,
+        tN: mapped[mapped.length - 1].time as number,
+      };
+    }
     if (!initializedRef.current) {
       chartRef.current?.timeScale().fitContent();
       initializedRef.current = true;
@@ -431,7 +564,7 @@ export function ExecutorChart({
     initializedRef.current = false;
   }, [tradingPair, interval]);
 
-  // Apply overlays: segments, price lines, markers
+  // Apply overlays: segments, price lines, trail window, markers
   useEffect(() => {
     const series = seriesRef.current;
     const chart = chartRef.current;
@@ -442,10 +575,127 @@ export function ExecutorChart({
     for (const s of segmentSeriesRef.current) {
       try { chart.removeSeries(s); } catch { /* ok */ }
     }
+    for (const pl of priceLinesRef.current) {
+      try { series.removePriceLine(pl); } catch { /* ok */ }
+    }
     gridVerticalLinesRef.current = [];
+    trailFillRef.current = null;
+    extraScalePricesRef.current = [];
     segmentSeriesRef.current = [];
+    priceLinesRef.current = [];
 
     const isMulti = overlays.length > 1;
+
+    if (!isMulti && overlays.length === 1) {
+      extraScalePricesRef.current = overlayScalePrices(overlays[0], overlayCandles);
+    }
+
+    // Full-width price lines + trail window only when focusing a single executor
+    if (!isMulti && overlays.length === 1) {
+      const overlay = overlays[0];
+      const extras = extraScalePricesRef.current.filter((p) => Number.isFinite(p) && p > 0);
+      const lo = extras.length ? Math.min(...extras) : 0;
+      const hi = extras.length ? Math.max(...extras) : 0;
+      const pad = extras.length ? Math.max((hi - lo) * 0.2, (hi + lo) * 0.0005) : 0;
+      const inView = (price: number) =>
+        extras.length === 0 || (price >= lo - pad && price <= hi + pad);
+
+      for (const pl of overlay.priceLines) {
+        if (!inView(pl.price)) continue;
+        const style =
+          pl.style === "dashed"
+            ? mod.LineStyle.Dashed
+            : pl.style === "dotted"
+              ? mod.LineStyle.Dotted
+              : mod.LineStyle.Solid;
+        try {
+          const priceLine = series.createPriceLine({
+            price: pl.price,
+            color: pl.color,
+            lineWidth: (pl.lineWidth as 1 | 2 | 3 | 4 | undefined) ?? 1,
+            lineStyle: style,
+            axisLabelVisible: pl.axisLabelVisible !== false,
+            title: pl.label,
+          });
+          priceLinesRef.current.push(priceLine);
+        } catch { /* skip */ }
+      }
+
+      const tw = overlay.trailWindow;
+      if (tw && inView(tw.activationPrice)) {
+        type TS = import("lightweight-charts").UTCTimestamp;
+        const candleRange = candleRangeRef.current;
+        const t1 = tsToSeconds(overlay.timeRange.start);
+        const t2 = Math.max(
+          tsToSeconds(overlay.timeRange.end),
+          t1 + 4,
+          candleRange?.tN ?? 0,
+        );
+        trailFillRef.current = {
+          startTime: t1,
+          endTime: t2,
+          topPrice: tw.top,
+          bottomPrice: tw.bottom,
+          armed: tw.armed,
+        };
+        const windowColor = tw.armed ? "rgba(245, 158, 11, 0.55)" : "rgba(245, 158, 11, 0.35)";
+        try {
+          const top = chart.addSeries(mod.LineSeries, {
+            color: windowColor,
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
+          top.setData([
+            { time: t1 as TS, value: tw.top },
+            { time: t2 as TS, value: tw.top },
+          ]);
+          segmentSeriesRef.current.push(top);
+
+          const bottom = chart.addSeries(mod.LineSeries, {
+            color: windowColor,
+            lineWidth: 2,
+            lineStyle: mod.LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
+          bottom.setData([
+            { time: t1 as TS, value: tw.bottom },
+            { time: t2 as TS, value: tw.bottom },
+          ]);
+          segmentSeriesRef.current.push(bottom);
+
+          gridVerticalLinesRef.current.push(
+            { time: t1, topPrice: tw.top, bottomPrice: tw.bottom, color: "#f59e0b" },
+            { time: t2, topPrice: tw.top, bottomPrice: tw.bottom, color: "#f59e0b" },
+          );
+        } catch { /* trail window render failed */ }
+      }
+
+      // Invisible anchors so native autoscale includes nearby extras (entry / armed trail).
+      const candleRange = candleRangeRef.current;
+      if (extras.length >= 1 && candleRange) {
+        type TS = import("lightweight-charts").UTCTimestamp;
+        const aLo = Math.min(...extras);
+        const aHi = Math.max(...extras);
+        try {
+          const anchor = chart.addSeries(mod.LineSeries, {
+            color: "rgba(0,0,0,0)",
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
+          anchor.setData([
+            { time: candleRange.t0 as TS, value: aLo },
+            { time: candleRange.tN as TS, value: aHi },
+          ]);
+          segmentSeriesRef.current.push(anchor);
+        } catch { /* ok */ }
+      }
+    }
 
     overlays.forEach((overlay: ExecutorOverlay, idx: number) => {
       const color = isMulti ? getExecutorColor(idx, overlay.pnl) : undefined;
@@ -548,14 +798,20 @@ export function ExecutorChart({
       segmentSeriesRef.current.push(lineSeries);
     });
 
-    // Trigger a redraw of grid vertical lines on the overlay canvas
-    if (gridVerticalLinesRef.current.length > 0) {
-      // Small delay to let chart render first
+    // Trigger a redraw of trail fill + grid vertical lines on the overlay canvas
+    if (gridVerticalLinesRef.current.length > 0 || trailFillRef.current) {
       setTimeout(() => {
         chart.timeScale().scrollToPosition(chart.timeScale().scrollPosition(), false);
       }, 50);
     }
-  }, [overlays, chartReady]);
+    // Re-apply autoscale so TP / trail prices expand the visible range.
+    try {
+      series.applyOptions({});
+      chart.priceScale("right").applyOptions({ autoScale: true });
+    } catch {
+      /* ok */
+    }
+  }, [overlays, chartReady, overlayCandles]);
 
   // Position snapshot bubbles along the time axis
   const snapshotPositions = useRef<{ tick: number; x: number }[]>([]);
@@ -658,6 +914,28 @@ export function ExecutorChart({
           {overlays.length > 1 && (
             <span className="text-[10px] text-[var(--color-text-muted)]">
               {overlays.length} executors overlaid
+            </span>
+          )}
+          {pnlVsTpLabel && (
+            <span
+              className="text-[10px] font-semibold tabular-nums"
+              title="HB closes on net PnL % (price); strategy form stores % of margin"
+            >
+              {pnlVsTpLabel}
+            </span>
+          )}
+          {trailingBadge && (
+            <span
+              className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+              style={{
+                color: trailingBadge.armed ? "#f59e0b" : "var(--color-text-muted)",
+                background: trailingBadge.armed
+                  ? "rgba(245, 158, 11, 0.15)"
+                  : "var(--color-surface)",
+                border: "1px solid var(--color-border)",
+              }}
+            >
+              {trailingBadge.label}
             </span>
           )}
           <button
@@ -769,7 +1047,7 @@ export function ExecutorChart({
       <div ref={wrapperRef} style={{ position: "relative", flex: fullscreen ? 1 : undefined }}>
         <div
           ref={containerRef}
-          style={{ height: fullscreen ? "100%" : height, width: "100%" }}
+          style={{ height: fullscreen ? "100%" : height, width: "100%", position: "relative" }}
         />
         {/* Executor tooltip overlay — rendered via portal to escape overflow-hidden */}
         {createPortal(

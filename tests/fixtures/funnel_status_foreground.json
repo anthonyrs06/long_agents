@@ -1,0 +1,23 @@
+{
+  "Foreground": {
+    "cead899c8e3aab4e": {
+      "TCP": {
+        "443": {
+          "HTTPS": true
+        }
+      },
+      "Web": {
+        "anthonys-macbook-pro.tail750ea1.ts.net:443": {
+          "Handlers": {
+            "/": {
+              "Proxy": "http://127.0.0.1:7777"
+            }
+          }
+        }
+      },
+      "AllowFunnel": {
+        "anthonys-macbook-pro.tail750ea1.ts.net:443": true
+      }
+    }
+  }
+}

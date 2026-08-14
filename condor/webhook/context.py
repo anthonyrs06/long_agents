@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable
 
 from condor.trading_agent.indicators import heikin_ashi, target_trend
+from condor.webhook.intervals import candle_key
 from condor.webhook.models import WebhookStrategy
 
 CandleFetcher = Callable[..., Awaitable[list[dict[str, Any]]]]
@@ -124,6 +125,9 @@ async def capture_trade_context(
     """Fetch market data and build HA/TT context. Safe on fetch failures."""
     candles_by_interval: dict[str, list[dict[str, Any]]] = {}
     intervals = list(strategy.context.candles_raw)
+    signal_tf = candle_key(strategy.chart_interval) if strategy.chart_interval else ""
+    if signal_tf and signal_tf not in intervals:
+        intervals.append(signal_tf)
     for tf in ("5m", "15m", "1h"):
         if tf not in intervals:
             intervals.append(tf)

@@ -1,8 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { api, type WebhookStrategyCreate, type WebhookStrategyInfo } from "@/lib/api";
+import {
+  barSeconds,
+  candleKey,
+  CHART_INTERVALS,
+  type ChartInterval,
+} from "@/lib/chart-interval";
 
 type Opposite = "close_and_flip" | "block" | "ignore";
+type FlipMode = "sequential" | "hl_native";
 
 export type StrategyFormState = {
   strategy_id: string;
@@ -20,8 +27,10 @@ export type StrategyFormState = {
   trailing_delta_pct: number;
   time_limit_sec: number;
   on_opposite_signal: Opposite;
+  flip_mode: FlipMode;
   max_open_positions: number;
   cooldown_sec: number;
+  chart_interval: ChartInterval | string;
   enabled: boolean;
   dry_run: boolean;
   order_book: boolean;
@@ -29,26 +38,44 @@ export type StrategyFormState = {
 };
 
 export function emptyForm(server: string): StrategyFormState {
+  // Defaults are margin-ROI percents (same scale as live webhook YAMLs).
+  // Hummingbot receives price% = ui% / leverage at executor create.
   return {
     strategy_id: "",
     name: "",
     server,
     connector_name: "hyperliquid_perpetual",
     trading_pair: "BTC-USD",
-    leverage: 10,
-    margin_quote: 10,
-    take_profit_pct: 2,
-    stop_loss_pct: 1,
-    trailing_activation_pct: 1.5,
-    trailing_delta_pct: 0.5,
+    leverage: 20,
+    margin_quote: 1,
+    take_profit_pct: 20,
+    stop_loss_pct: 40,
+    trailing_activation_pct: 10,
+    trailing_delta_pct: 2.5,
     time_limit_sec: 0,
     on_opposite_signal: "close_and_flip",
+    flip_mode: "hl_native",
     max_open_positions: 1,
-    cooldown_sec: 300,
+    cooldown_sec: 900,
+    chart_interval: "15",
     enabled: true,
     dry_run: true,
     order_book: true,
     funding: true,
+  };
+}
+
+/** Live helper: margin-ROI UI % → approx $ PnL and HB price%. */
+export function barrierPreview(
+  uiPct: number,
+  marginQuote: number,
+  leverage: number,
+): { dollars: number; pricePct: number } {
+  const lev = Math.max(leverage, 1);
+  const frac = Math.max(uiPct, 0) / 100;
+  return {
+    dollars: Math.max(marginQuote, 0) * frac,
+    pricePct: (Math.max(uiPct, 0) / lev),
   };
 }
 
@@ -67,8 +94,10 @@ export function formFromStrategy(s: WebhookStrategyInfo): StrategyFormState {
     trailing_delta_pct: s.trailing_stop.trailing_delta * 100,
     time_limit_sec: s.time_limit_sec ?? 0,
     on_opposite_signal: s.on_opposite_signal,
+    flip_mode: s.flip_mode === "sequential" ? "sequential" : "hl_native",
     max_open_positions: s.max_open_positions,
-    cooldown_sec: s.cooldown_sec,
+    cooldown_sec: Number.isFinite(s.cooldown_sec) ? s.cooldown_sec : 0,
+    chart_interval: s.chart_interval || "15",
     enabled: s.enabled,
     dry_run: s.dry_run,
     order_book: s.context?.order_book ?? true,
@@ -93,18 +122,38 @@ export function formToPayload(form: StrategyFormState): WebhookStrategyCreate {
     },
     time_limit_sec: form.time_limit_sec > 0 ? form.time_limit_sec : null,
     on_opposite_signal: form.on_opposite_signal,
+    flip_mode: form.flip_mode,
     max_open_positions: form.max_open_positions,
-    cooldown_sec: form.cooldown_sec,
+    cooldown_sec: Number.isFinite(form.cooldown_sec) ? form.cooldown_sec : 0,
+    chart_interval: form.chart_interval,
     enabled: form.enabled,
     dry_run: form.dry_run,
     context: {
       heikin_ashi: true,
       target_trend: true,
-      candles_raw: ["1m", "5m", "15m"],
+      candles_raw: Array.from(
+        new Set(
+          ["1m", "5m", "15m", candleKey(form.chart_interval)].filter(Boolean),
+        ),
+      ),
       order_book: form.order_book,
       funding: form.funding,
     },
   };
+}
+
+/** Keep an explicit cooldown (including 0) when the chart interval changes. */
+export function cooldownAfterIntervalChange(
+  currentCooldown: number,
+  prevInterval: string,
+  nextInterval: string,
+): number {
+  const prevBar = barSeconds(prevInterval);
+  const nextBar = barSeconds(nextInterval);
+  if (currentCooldown !== prevBar) {
+    return currentCooldown;
+  }
+  return nextBar || currentCooldown;
 }
 
 export function validateForm(form: StrategyFormState): string[] {
@@ -143,6 +192,30 @@ function Field({
 const inputClass =
   "w-full rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5 text-sm text-[var(--color-text)] focus:border-[var(--color-primary)] focus:outline-none";
 
+function fmtUsd(n: number): string {
+  return n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+}
+
+function BarrierPreviewBlock({ form }: { form: StrategyFormState }) {
+  const tp = barrierPreview(form.take_profit_pct, form.margin_quote, form.leverage);
+  const sl = barrierPreview(form.stop_loss_pct, form.margin_quote, form.leverage);
+  const act = barrierPreview(form.trailing_activation_pct, form.margin_quote, form.leverage);
+  const delta = barrierPreview(form.trailing_delta_pct, form.margin_quote, form.leverage);
+  return (
+    <p className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2 text-[10px] leading-relaxed text-[var(--color-text-muted)]">
+      Margin ROI → Hummingbot price% (÷ leverage {Math.max(form.leverage, 1)}×):
+      <br />
+      TP {form.take_profit_pct}% of ${fmtUsd(form.margin_quote)} ≈ ${fmtUsd(tp.dollars)} ≈{" "}
+      {tp.pricePct.toFixed(3)}% price · SL {form.stop_loss_pct}% ≈ ${fmtUsd(sl.dollars)} ≈{" "}
+      {sl.pricePct.toFixed(3)}% price
+      <br />
+      Trail arm {form.trailing_activation_pct}% ≈ ${fmtUsd(act.dollars)} ≈ {act.pricePct.toFixed(3)}%
+      price · delta {form.trailing_delta_pct}% ≈ ${fmtUsd(delta.dollars)} ≈{" "}
+      {delta.pricePct.toFixed(3)}% price
+    </p>
+  );
+}
+
 export function StrategyForm({
   form,
   setForm,
@@ -162,6 +235,14 @@ export function StrategyForm({
 
   const set = <K extends keyof StrategyFormState>(key: K, value: StrategyFormState[K]) =>
     setForm({ ...form, [key]: value });
+
+  const setChartInterval = (next: string) => {
+    setForm({
+      ...form,
+      chart_interval: next,
+      cooldown_sec: cooldownAfterIntervalChange(form.cooldown_sec, form.chart_interval, next),
+    });
+  };
 
   return (
     <div className="space-y-5">
@@ -269,20 +350,38 @@ export function StrategyForm({
               onChange={(e) => set("leverage", Number(e.target.value) || 0)}
             />
           </Field>
-          <Field label="Max open positions">
+          <Field label="Max same-side executors (pyramiding)">
             <input
               type="number"
+              min={1}
               className={inputClass}
               value={form.max_open_positions}
               onChange={(e) => set("max_open_positions", Number(e.target.value) || 1)}
             />
+          </Field>
+          <Field label="Chart interval">
+            <select
+              className={inputClass}
+              value={form.chart_interval}
+              onChange={(e) => setChartInterval(e.target.value)}
+            >
+              {CHART_INTERVALS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </Field>
           <Field label="Cooldown (sec)">
             <input
               type="number"
               className={inputClass}
               value={form.cooldown_sec}
-              onChange={(e) => set("cooldown_sec", Number(e.target.value) || 0)}
+              min={0}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                set("cooldown_sec", Number.isFinite(n) ? Math.max(0, n) : 0);
+              }}
             />
           </Field>
           <Field label="On opposite signal">
@@ -294,6 +393,17 @@ export function StrategyForm({
               <option value="close_and_flip">Close and flip</option>
               <option value="block">Block new signal</option>
               <option value="ignore">Ignore</option>
+            </select>
+          </Field>
+          <Field label="Flip mode (HL one-way)">
+            <select
+              className={inputClass}
+              value={form.flip_mode}
+              onChange={(e) => set("flip_mode", e.target.value as FlipMode)}
+              disabled={form.on_opposite_signal !== "close_and_flip"}
+            >
+              <option value="hl_native">HL-native (OPEN is reverse) — default</option>
+              <option value="sequential">Sequential (wait HL flat)</option>
             </select>
           </Field>
         </div>
@@ -308,6 +418,24 @@ export function StrategyForm({
           </span>{" "}
           (margin × leverage). Hyperliquid BTC typically requires ≥ $10 notional.
         </p>
+        <p className="text-[10px] text-[var(--color-text-muted)]">
+          Max same-side: <span className="text-[var(--color-text)]">1</span> = ignore further
+          same-side alerts (no pyramid); <span className="text-[var(--color-text)]">2+</span> =
+          allow adds up to N.
+        </p>
+        <p className="text-[10px] text-[var(--color-text-muted)]">
+          Default cooldown = one bar of the chart interval; it also applies to flips (not only
+          flat re-entry). Set 0 for no cooldown. Changing the interval only resets cooldown
+          when it still matches the previous bar.
+        </p>
+        <p className="text-[10px] text-[var(--color-text-muted)]">
+          Hyperliquid is one-way (one net per pair). Default{" "}
+          <span className="text-[var(--color-text)]">HL-native</span> stops the old manager
+          without closing and lets the new OPEN flatten/reverse — faster; a failed create can
+          leave unmanaged HL exposure.{" "}
+          <span className="text-[var(--color-text)]">Sequential</span> closes first, waits
+          until HL is flat, then opens the new side.
+        </p>
       </section>
 
       <section className="space-y-2.5">
@@ -315,7 +443,7 @@ export function StrategyForm({
           Exit strategy
         </h3>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Stop loss (%)">
+          <Field label="Stop loss (% of margin)">
             <input
               type="number"
               step="0.01"
@@ -324,7 +452,7 @@ export function StrategyForm({
               onChange={(e) => set("stop_loss_pct", Number(e.target.value) || 0)}
             />
           </Field>
-          <Field label="Take profit (%)">
+          <Field label="Take profit (% of margin)">
             <input
               type="number"
               step="0.01"
@@ -342,6 +470,7 @@ export function StrategyForm({
             />
           </Field>
         </div>
+        <BarrierPreviewBlock form={form} />
       </section>
 
       <section className="space-y-2.5">
@@ -349,7 +478,7 @@ export function StrategyForm({
           Trailing stop (required)
         </h3>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Activation (%)">
+          <Field label="Activation (% of margin)">
             <input
               type="number"
               step="0.01"
@@ -358,7 +487,7 @@ export function StrategyForm({
               onChange={(e) => set("trailing_activation_pct", Number(e.target.value) || 0)}
             />
           </Field>
-          <Field label="Trailing delta (%)">
+          <Field label="Trailing delta (% of margin)">
             <input
               type="number"
               step="0.01"
@@ -369,7 +498,8 @@ export function StrategyForm({
           </Field>
         </div>
         <p className="text-[10px] text-[var(--color-text-muted)]">
-          Trailing activates after price moves activation % in your favor, then trails by delta %.
+          Percents are margin ROI. Trailing arms after that ROI is reached, then trails by delta
+          (converted to price% for Hummingbot as ui% ÷ leverage).
         </p>
       </section>
 

@@ -1,0 +1,203 @@
+"""TDD: orphan stop planning vs Hyperliquid net."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from condor.webhook.adapter import NormalizedExecutor, StopResult
+from condor.webhook.config import WebhookSettings
+from condor.webhook.orphan_policy import net_amount_for_pair, plan_orphan_stops
+from condor.webhook.reconciler import ExecutorReconciler
+from condor.webhook.repository import WebhookRepository
+
+
+def test_plan_stops_all_same_side_when_hl_flat():
+    plan = plan_orphan_stops(
+        [
+            {"executor_id": "a", "side": 1, "created_at": 1},
+            {"executor_id": "b", "side": 1, "created_at": 2},
+        ],
+        hl_net_amount=0.0,
+        max_open_positions=1,
+    )
+    assert [p.reason for p in plan] == ["hl_flat", "hl_flat"]
+    assert {p.executor_id for p in plan} == {"a", "b"}
+
+
+def test_plan_stuck_hedge_keeps_newest():
+    plan = plan_orphan_stops(
+        [
+            {"executor_id": "old-long", "side": 1, "created_at": 1},
+            {"executor_id": "new-short", "side": 2, "created_at": 2},
+        ],
+        hl_net_amount=0.0,
+        max_open_positions=1,
+    )
+    assert [p.executor_id for p in plan] == ["old-long"]
+    assert plan[0].reason == "stuck_hedge"
+
+
+def test_plan_stale_stuck_hedge_stops_all():
+    now = 1_786_735_743.0
+    plan = plan_orphan_stops(
+        [
+            {"executor_id": "old-long", "side": 1, "created_at": now - 600},
+            {"executor_id": "new-short", "side": 2, "created_at": now - 300},
+        ],
+        hl_net_amount=0.0,
+        max_open_positions=1,
+        now=now,
+        stuck_hedge_grace_sec=120.0,
+    )
+    assert {p.executor_id for p in plan} == {"old-long", "new-short"}
+    assert {p.reason for p in plan} == {"hl_flat"}
+
+
+def test_plan_stops_opposite_then_excess_same_side():
+    plan = plan_orphan_stops(
+        [
+            {"executor_id": "old-long", "side": "BUY", "created_at": 1},
+            {"executor_id": "new-long", "side": 1, "created_at": 2},
+            {"executor_id": "short", "side": "SELL", "created_at": 3},
+        ],
+        hl_net_amount=0.0003,  # long net
+        max_open_positions=1,
+    )
+    reasons = {p.executor_id: p.reason for p in plan}
+    assert reasons["short"] == "opposite_excess"
+    assert reasons["old-long"] == "max_open_excess"
+    assert "new-long" not in reasons
+
+
+def test_net_amount_flat_when_no_rows():
+    assert net_amount_for_pair([], connector_name="hyperliquid_perpetual", trading_pair="BTC-USD") == 0.0
+
+
+def test_net_amount_signed_short():
+    net = net_amount_for_pair(
+        [
+            {
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "amount": 0.01,
+                "side": "SHORT",
+            }
+        ],
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+    )
+    assert net == pytest.approx(-0.01)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> WebhookRepository:
+    r = WebhookRepository(tmp_path / "webhooks.db")
+    r.open()
+    yield r
+    r.close()
+
+
+def test_reconciler_stops_orphans_when_hl_flat(repo: WebhookRepository, tmp_path: Path):
+    from condor.webhook.ledger import TradeLedger
+
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(
+        return_value=[
+            NormalizedExecutor(
+                executor_id="z1",
+                controller_id="ctrl-a",
+                status="running",
+                trading_pair="BTC-USD",
+                side=1,
+                amount=0.01,
+                created_at=1.0,
+            ),
+            NormalizedExecutor(
+                executor_id="z2",
+                controller_id="ctrl-a",
+                status="running",
+                trading_pair="BTC-USD",
+                side=2,
+                amount=0.01,
+                created_at=2.0,
+            ),
+        ]
+    )
+    adapter.stop_executor = AsyncMock(return_value=StopResult(status="ok"))
+
+    async def fetch_positions(_server: str):
+        return []  # flat
+
+    ledger = TradeLedger(tmp_path / "trades")
+    settings = WebhookSettings(execution_mode="live", full_reconcile_sec=0.01, reconcile_poll_sec=0.01)
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=settings,
+        list_strategies=lambda: [
+            {
+                "strategy_id": "s1",
+                "server": "local",
+                "controller_id": "ctrl-a",
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "max_open_positions": 1,
+                "enabled": True,
+            }
+        ],
+        fetch_positions=fetch_positions,
+        ledger=ledger,
+        orphan_stop_enabled=True,
+    )
+    asyncio.run(reconciler.startup_reconcile())
+    # Mixed + HL flat: keep newest (z2), stop older (z1) as stuck hedge
+    assert adapter.stop_executor.await_count == 1
+    adapter.stop_executor.assert_awaited_with("local", "z1", keep_position=True)
+    events = ledger.read_events("s1", limit=10)
+    assert sum(1 for e in events if e.get("event") == "orphan_stop") == 1
+
+
+def test_reconciler_skips_orphan_stop_on_position_fetch_error(repo: WebhookRepository):
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(
+        return_value=[
+            NormalizedExecutor(
+                executor_id="z1",
+                controller_id="ctrl-a",
+                status="running",
+                trading_pair="BTC-USD",
+                side=1,
+                amount=0.01,
+                created_at=1.0,
+            )
+        ]
+    )
+    adapter.stop_executor = AsyncMock(return_value=StopResult(status="ok"))
+
+    async def boom(_server: str):
+        raise RuntimeError("hl down")
+
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(execution_mode="live"),
+        list_strategies=lambda: [
+            {
+                "strategy_id": "s1",
+                "server": "local",
+                "controller_id": "ctrl-a",
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "max_open_positions": 1,
+                "enabled": True,
+            }
+        ],
+        fetch_positions=boom,
+        orphan_stop_enabled=True,
+    )
+    asyncio.run(reconciler.startup_reconcile())
+    assert adapter.stop_executor.await_count == 0

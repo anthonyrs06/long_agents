@@ -76,13 +76,55 @@ def test_build_executor_config_sizes_from_margin_times_leverage():
     assert cfg["amount"] == pytest.approx(0.0006, rel=1e-6)
     assert cfg["leverage"] == 30
     tbc = cfg["triple_barrier_config"]
-    assert tbc["take_profit"] == 0.02
-    assert tbc["stop_loss"] == 0.01
-    assert tbc["trailing_stop"] == {
-        "activation_price": 0.015,
-        "trailing_delta": 0.005,
-    }
+    # UI stores margin-ROI fractions; HB gets price% = ui / leverage.
+    assert tbc["take_profit"] == pytest.approx(0.02 / 30)
+    assert tbc["stop_loss"] == pytest.approx(0.01 / 30)
+    assert tbc["trailing_stop"]["activation_price"] == pytest.approx(0.015 / 30)
+    assert tbc["trailing_stop"]["trailing_delta"] == pytest.approx(0.005 / 30)
     assert cfg["controller_id"] == "tv_webhook_btc"
+    assert cfg["barrier_conversion"]["margin_roi"]["take_profit"] == 0.02
+    assert cfg["barrier_conversion"]["hb_price_pct"]["take_profit"] == pytest.approx(0.02 / 30)
+    assert cfg["barrier_conversion"]["leverage"] == 30
+
+
+def test_build_executor_config_converts_margin_roi_barriers_by_leverage():
+    """$1 / 20× / TP 20% of margin → HB take_profit 1% price."""
+    strategy = WebhookStrategy(
+        strategy_id="tv_roi",
+        name="ROI",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        controller_id="tv_webhook_roi",
+    )
+    cfg = build_position_executor_config(strategy, side=1, mid_price=50000.0)
+    tbc = cfg["triple_barrier_config"]
+    assert tbc["take_profit"] == pytest.approx(0.01)
+    assert tbc["stop_loss"] == pytest.approx(0.02)
+    assert tbc["trailing_stop"]["activation_price"] == pytest.approx(0.005)
+    assert tbc["trailing_stop"]["trailing_delta"] == pytest.approx(0.00125)
+
+
+def test_build_executor_config_rejects_leverage_below_one():
+    strategy = WebhookStrategy(
+        strategy_id="tv_bad_lev",
+        name="Bad",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=0,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+    )
+    with pytest.raises(ValueError, match="leverage"):
+        build_position_executor_config(strategy, side=1, mid_price=50000.0)
 
 
 def test_strategy_from_dict_accepts_margin_quote():
@@ -310,3 +352,461 @@ def test_create_executor_runs_before_context_capture(tmp_path):
 
     asyncio.run(run())
     assert order[0] == "create"
+
+
+def test_list_open_executors_failure_is_fail_closed(tmp_path):
+    """Lookup failure must not treat the book as flat and ENTER again."""
+    import asyncio
+    import json
+
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_fail_closed",
+        name="FC",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_fc",
+        max_open_positions=1,
+    )
+    created: list[object] = []
+
+    async def fake_create(*_a, **_k):
+        created.append(True)
+        return {"executor_id": "should-not-happen"}
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("hb down")
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        list_open_executors=boom,
+        get_mid_price=None,
+    )
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "buy", "symbol": "BTCUSD", "alert_id": "fc-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "error"
+    assert result.get("retryable") is True
+    assert "list_open" in str(result.get("error", "")).lower() or "open" in str(
+        result.get("error", "")
+    ).lower()
+    assert created == []
+    ledger = (tmp_path / "tv_fail_closed" / "trades.jsonl").read_text()
+    events = [json.loads(line) for line in ledger.strip().splitlines() if line.strip()]
+    assert any(e.get("event") == "entry_error" for e in events)
+    assert not any(e.get("event") == "entry" for e in events)
+
+
+@pytest.mark.parametrize(
+    "side_raw,expected",
+    [
+        ("BUY", 1),
+        ("SELL", 2),
+        ("buy", 1),
+        ("sell", 2),
+        (1, 1),
+        (2, 2),
+        ("1", 1),
+        ("2", 2),
+        ("LONG", 1),
+        ("SHORT", 2),
+    ],
+)
+def test_parse_executor_side_labels(side_raw, expected):
+    from condor.webhook.sides import parse_executor_side
+
+    assert parse_executor_side(side_raw) == expected
+
+
+def test_legacy_buy_string_side_triggers_close_and_flip(tmp_path):
+    """Live HB returns BUY/SELL; opposite alert must flip, not silent ENTER."""
+    import asyncio
+    import json
+
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_side_parse",
+        name="SP",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_sp",
+        max_open_positions=1,
+        cooldown_sec=0,
+        on_opposite_signal=OppositeSignalPolicy.CLOSE_AND_FLIP,
+    )
+    created: list[dict] = []
+    stopped: list[str] = []
+
+    async def fake_create(*_a, **kwargs):
+        created.append(kwargs.get("config") or {})
+        return {"executor_id": "new-short"}
+
+    async def fake_stop(*_a, **kwargs):
+        stopped.append(str(kwargs.get("executor_id") or ""))
+        return {"status": "ok"}
+
+    open_state = [
+        {
+            "executor_id": "old-long",
+            "status": "RUNNING",
+            "side": "BUY",
+            "config": {"side": "BUY", "controller_id": "tv_webhook_sp"},
+        }
+    ]
+
+    async def fake_open(*_a, **_k):
+        return list(open_state)
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        stop_executor=fake_stop,
+        list_open_executors=fake_open,
+        get_mid_price=None,
+        flip_timeout_sec=0.5,
+        flip_poll_sec=0.05,
+    )
+
+    # After stop, exchange is flat so wait-until-flat succeeds.
+    async def fake_open_then_clear(*_a, **_k):
+        if stopped:
+            return []
+        return list(open_state)
+
+    async def fake_positions(*, strategy=None, **_k):
+        return []
+
+    svc.list_open_executors = fake_open_then_clear
+    svc.fetch_positions = fake_positions
+
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "sell", "symbol": "BTCUSD", "alert_id": "sp-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "entered"
+    assert stopped[0] == "old-long"
+    assert len(created) == 1
+    ledger = (tmp_path / "tv_side_parse" / "trades.jsonl").read_text()
+    events = [json.loads(line) for line in ledger.strip().splitlines() if line.strip()]
+    assert any(e.get("event") == "flip_close" for e in events)
+
+
+def test_flip_mode_defaults_to_hl_native():
+    from condor.webhook.models import FlipMode, TrailingStop, WebhookStrategy, strategy_from_dict
+
+    s = WebhookStrategy(
+        strategy_id="s1",
+        name="s1",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+    )
+    assert s.flip_mode == FlipMode.HL_NATIVE
+
+    loaded = strategy_from_dict(
+        {
+            "strategy_id": "s2",
+            "name": "s2",
+            "server": "local",
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "leverage": 20,
+            "margin_quote": 1.0,
+            "take_profit": 0.2,
+            "stop_loss": 0.4,
+            "trailing_stop": {"activation_price": 0.1, "trailing_delta": 0.025},
+        }
+    )
+    assert loaded.flip_mode == FlipMode.HL_NATIVE
+    assert loaded.to_public_dict()["flip_mode"] == "hl_native"
+
+
+def test_legacy_sequential_flip_blocks_create_while_hl_still_open(tmp_path):
+    import asyncio
+
+    from condor.webhook.models import FlipMode
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_fast_flip",
+        name="FF",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_ff",
+        max_open_positions=1,
+        cooldown_sec=0,
+        on_opposite_signal=OppositeSignalPolicy.CLOSE_AND_FLIP,
+        flip_mode=FlipMode.SEQUENTIAL,
+    )
+    created: list[object] = []
+    stopped: list[str] = []
+    keep_flags: list[bool] = []
+
+    async def fake_create(*_a, **_k):
+        created.append(True)
+        return {"executor_id": "new-short"}
+
+    async def fake_stop(*_a, **kwargs):
+        stopped.append(str(kwargs.get("executor_id") or ""))
+        keep_flags.append(bool(kwargs.get("keep_position")))
+        return {"status": "ok"}
+
+    async def fake_open(*_a, **_k):
+        return [
+            {
+                "executor_id": "old-long",
+                "status": "RUNNING",
+                "side": "BUY",
+                "config": {"side": "BUY"},
+            }
+        ]
+
+    async def still_long(*, strategy=None, **_k):
+        return [
+            {
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "amount": 0.01,
+                "side": "LONG",
+            }
+        ]
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        stop_executor=fake_stop,
+        list_open_executors=fake_open,
+        get_mid_price=None,
+        fetch_positions=still_long,
+        flip_timeout_sec=0.2,
+        flip_poll_sec=0.05,
+    )
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "sell", "symbol": "BTCUSD", "alert_id": "ff-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "error"
+    assert "hl_not_flat" in str(result.get("error") or "")
+    assert "old-long" in stopped
+    assert keep_flags[0] is False
+    assert created == []
+
+
+def test_legacy_hl_native_flip_keeps_position_and_creates_immediately(tmp_path):
+    import asyncio
+
+    from condor.webhook.models import FlipMode
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_native_flip",
+        name="NF",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_nf",
+        max_open_positions=1,
+        cooldown_sec=0,
+        on_opposite_signal=OppositeSignalPolicy.CLOSE_AND_FLIP,
+        flip_mode=FlipMode.HL_NATIVE,
+    )
+    created: list[object] = []
+    keep_flags: list[bool] = []
+
+    async def fake_create(*_a, **_k):
+        created.append(True)
+        return {"executor_id": "new-short"}
+
+    async def fake_stop(*_a, **kwargs):
+        keep_flags.append(bool(kwargs.get("keep_position")))
+        return {"status": "ok"}
+
+    async def fake_open(*_a, **_k):
+        return [
+            {
+                "executor_id": "old-long",
+                "status": "RUNNING",
+                "side": "BUY",
+                "config": {"side": "BUY"},
+            }
+        ]
+
+    async def still_long(*, strategy=None, **_k):
+        return [
+            {
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "amount": 0.01,
+                "side": "LONG",
+            }
+        ]
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        stop_executor=fake_stop,
+        list_open_executors=fake_open,
+        get_mid_price=None,
+        fetch_positions=still_long,
+    )
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "sell", "symbol": "BTCUSD", "alert_id": "nf-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "entered"
+    assert keep_flags[0] is True
+    assert created
+
+
+def test_legacy_buy_string_same_side_is_noop(tmp_path):
+    import asyncio
+
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_same_buy",
+        name="SB",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_sb",
+        max_open_positions=1,
+        cooldown_sec=0,
+    )
+    created: list[object] = []
+
+    async def fake_create(*_a, **_k):
+        created.append(True)
+        return {"executor_id": "nope"}
+
+    async def fake_open(*_a, **_k):
+        return [
+            {
+                "executor_id": "old-long",
+                "status": "RUNNING",
+                "side": "BUY",
+                "config": {"side": "BUY"},
+            }
+        ]
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        list_open_executors=fake_open,
+    )
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "buy", "symbol": "BTCUSD", "alert_id": "sb-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "ignored_same_side"
+    assert created == []
+
+
+def test_legacy_stop_error_dict_aborts_flip(tmp_path):
+    import asyncio
+
+    from condor.webhook.service import WebhookEntryService
+
+    strategy = WebhookStrategy(
+        strategy_id="tv_stop_err",
+        name="SE",
+        server="local",
+        connector_name="hyperliquid_perpetual",
+        trading_pair="BTC-USD",
+        leverage=20,
+        margin_quote=1.0,
+        take_profit=0.2,
+        stop_loss=0.4,
+        trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
+        dry_run=False,
+        controller_id="tv_webhook_se",
+        max_open_positions=1,
+        cooldown_sec=0,
+        on_opposite_signal=OppositeSignalPolicy.CLOSE_AND_FLIP,
+    )
+    created: list[object] = []
+
+    async def fake_create(*_a, **_k):
+        created.append(True)
+        return {"executor_id": "should-not"}
+
+    async def fake_stop(*_a, **_k):
+        return {"status": "error", "message": "Executor not found"}
+
+    async def fake_open(*_a, **_k):
+        return [
+            {
+                "executor_id": "zombie",
+                "status": "RUNNING",
+                "side": "BUY",
+                "config": {"side": "BUY"},
+            }
+        ]
+
+    svc = WebhookEntryService(
+        trades_root=tmp_path,
+        create_executor=fake_create,
+        stop_executor=fake_stop,
+        list_open_executors=fake_open,
+    )
+    result = asyncio.run(
+        svc.handle_alert(
+            strategy,
+            {"action": "sell", "symbol": "BTCUSD", "alert_id": "se-1", "price": 50000},
+        )
+    )
+    assert result["status"] == "error"
+    assert "stop" in str(result.get("error", "")).lower()
+    assert created == []

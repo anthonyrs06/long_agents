@@ -12,7 +12,14 @@
   Stop:
     launchctl unload ~/Library/LaunchAgents/com.condor.app.plist
 
-  Requires .env with NGROK_AUTO=true (and secrets) in REPO_ROOT.
+  Log rotation:
+    launchd does not rotate StandardOutPath / StandardErrorPath. Use newsyslog
+    (macOS) or an external rotator on ~/Library/Logs/condor/*.log so disk does
+    not fill. Example newsyslog line (as root, in /etc/newsyslog.conf):
+      ~/Library/Logs/condor/*.log  644  5  5120  *  J
+    Or periodically:  truncate -s 0 ~/Library/Logs/condor/stdout.log
+
+  Requires .env with NGROK_AUTO=true, NGROK_DOMAIN=<reserved>, and secrets in REPO_ROOT.
 -->
 <plist version="1.0">
 <dict>
@@ -33,6 +40,10 @@
   <key>KeepAlive</key>
   <true/>
 
+  <!-- Avoid tight crash loops (seconds between restart attempts). -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
   <key>StandardOutPath</key>
   <string>HOME/Library/Logs/condor/stdout.log</string>
 
@@ -46,6 +57,18 @@
     <!-- caffeinate on by default in run-condor.sh; set false to allow idle sleep -->
     <key>CONDOR_CAFFEINATE</key>
     <string>true</string>
+    <!-- Production: never uvicorn --reload under launchd -->
+    <key>CONDOR_DEV_RELOAD</key>
+    <string>false</string>
+    <!-- Auto-start ngrok by default. To use Tailscale Funnel instead, set
+         PUBLIC_INGRESS=funnel in .env (do not rely on FUNNEL_AUTO alone —
+         this plist injects NGROK_AUTO=true and both-autos without
+         PUBLIC_INGRESS will fail closed). See deploy/tailscale-funnel.md -->
+    <key>NGROK_AUTO</key>
+    <string>true</string>
+    <!-- Durable webhook path: inbox + orphan reconciler (legacy skips both) -->
+    <key>WEBHOOK_EXECUTION_MODE</key>
+    <string>live</string>
   </dict>
 </dict>
 </plist>

@@ -25,6 +25,7 @@ import { useRates } from "@/hooks/useRates";
 import { useCondorWebSocket } from "@/hooks/useWebSocket";
 import { useServer } from "@/hooks/useServer";
 import { api, type ExecutorInfo } from "@/lib/api";
+import { readBarrierPercents } from "@/lib/executor-overlays";
 import {
   formatUsd,
   formatVolume,
@@ -38,6 +39,96 @@ import {
   formatCurrencyPnl,
   formatCurrencyVolume,
 } from "@/lib/formatters";
+
+/** Read HB price% barriers from nested triple_barrier_config (or top-level). */
+function readTripleBarrier(ex: ExecutorInfo): Record<string, unknown> {
+  const config = (ex.config || {}) as Record<string, unknown>;
+  const raw = config.triple_barrier_config;
+  if (!raw) return {};
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return typeof raw === "object" && raw ? (raw as Record<string, unknown>) : {};
+}
+
+function barrierTpPricePct(ex: ExecutorInfo): number | null {
+  const tbc = readTripleBarrier(ex);
+  const tp = tbc.take_profit ?? (ex.config as Record<string, unknown> | undefined)?.take_profit;
+  if (tp == null || Number(tp) <= 0 || Number(tp) === -1) return null;
+  return Number(tp);
+}
+
+/** Live PnL% vs HB take-profit price% (e.g. +0.20% / TP 1.00%). */
+function formatBarrierProgress(ex: ExecutorInfo): string {
+  const live = formatPct(ex.net_pnl_pct);
+  const tp = barrierTpPricePct(ex);
+  if (tp == null) return live;
+  return `${live} / TP ${(tp * 100).toFixed(2)}%`;
+}
+
+function BarrierMeters({ executor }: { executor: ExecutorInfo }) {
+  const barriers = readBarrierPercents((executor.config || {}) as Record<string, unknown>);
+  const live = Number(executor.net_pnl_pct || 0);
+  const tp = barriers.takeProfit > 0 && barriers.takeProfit !== -1 ? barriers.takeProfit : null;
+  const arm = barriers.trailingActivation > 0 ? barriers.trailingActivation : null;
+  const lev = Number((executor.config || {}).leverage || 0);
+  const pct = (v: number) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}%`;
+  const bar = (value: number, target: number, color: string) => {
+    const ratio = target > 0 ? Math.max(0, Math.min(1, value / target)) : 0;
+    return (
+      <div className="h-1.5 rounded-full bg-[var(--color-border)] overflow-hidden">
+        <div className="h-full rounded-full" style={{ width: `${(ratio * 100).toFixed(1)}%`, background: color }} />
+      </div>
+    );
+  };
+
+  if (tp == null && arm == null) {
+    return (
+      <div className="font-medium tabular-nums" style={{ color: live ? pnlColor(live) : undefined }}>
+        {formatPct(live)}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2.5">
+      {tp != null && (
+        <div>
+          <div className="flex justify-between text-xs mb-1">
+            <span className="text-[var(--color-text-muted)]">To take-profit</span>
+            <span className="tabular-nums font-medium" style={{ color: pnlColor(live) }}>
+              {pct(live)} / TP {(tp * 100).toFixed(2)}% price
+            </span>
+          </div>
+          {bar(live, tp, "var(--color-green)")}
+          {lev > 0 && (
+            <div className="text-[10px] text-[var(--color-text-muted)] mt-0.5">
+              ≈ {(live * lev * 100).toFixed(1)}% / {(tp * lev * 100).toFixed(0)}% of margin @{lev}×
+            </div>
+          )}
+        </div>
+      )}
+      {arm != null && (
+        <div>
+          <div className="flex justify-between text-xs mb-1">
+            <span className="text-[var(--color-text-muted)]">To trail arm</span>
+            <span
+              className="tabular-nums font-medium"
+              style={{ color: live >= arm ? "#f59e0b" : "var(--color-text-muted)" }}
+            >
+              {live >= arm ? "Armed" : `${pct(live)} / ${(arm * 100).toFixed(2)}% price`}
+            </span>
+          </div>
+          {bar(live, arm, "#f59e0b")}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ── Multi-select dropdown ──
 
@@ -339,7 +430,7 @@ export function ExecutorTable({
               <SortHeader label="Pair" sortKey="trading_pair" currentKey={sortKey} currentDir={sortDir} onSort={onSort} />
               <SortHeader label="Side" sortKey="side" currentKey={sortKey} currentDir={sortDir} onSort={onSort} />
               <SortHeader label="PnL" sortKey="pnl" currentKey={sortKey} currentDir={sortDir} onSort={onSort} align="right" />
-              <SortHeader label="PnL%" sortKey="net_pnl_pct" currentKey={sortKey} currentDir={sortDir} onSort={onSort} align="right" />
+              <SortHeader label="PnL% / TP" sortKey="net_pnl_pct" currentKey={sortKey} currentDir={sortDir} onSort={onSort} align="right" />
               <SortHeader label="Volume" sortKey="volume" currentKey={sortKey} currentDir={sortDir} onSort={onSort} align="right" />
               <SortHeader label="Fees" sortKey="cum_fees_quote" currentKey={sortKey} currentDir={sortDir} onSort={onSort} align="right" />
               <SortHeader label="Close Type" sortKey="close_type" currentKey={sortKey} currentDir={sortDir} onSort={onSort} />
@@ -398,10 +489,11 @@ export function ExecutorTable({
                     {fmtPnl(ex.pnl, quote)}
                   </td>
                   <td
-                    className="px-4 py-2.5 text-sm text-right tabular-nums"
+                    className="px-4 py-2.5 text-sm text-right tabular-nums whitespace-nowrap"
                     style={{ color: ex.net_pnl_pct ? pnlColor(ex.net_pnl_pct) : undefined }}
+                    title="HB closes on net PnL % (price); strategy form stores % of margin"
                   >
-                    {formatPct(ex.net_pnl_pct)}
+                    {formatBarrierProgress(ex)}
                   </td>
                   <td className="px-4 py-2.5 text-sm text-right tabular-nums text-[var(--color-text-muted)]">
                     {fmtVol(ex.volume, quote)}
@@ -576,6 +668,30 @@ export function DetailPanel({
                 {executor.close_type}
               </span>
             )}
+            {(() => {
+              const raw = tripleBarrier.trailing_stop;
+              const trail =
+                raw && typeof raw === "object"
+                  ? (raw as { activation_price?: number })
+                  : null;
+              const act = Number(trail?.activation_price);
+              if (!(act > 0) || !isExecutorActive(executor.status)) return null;
+              const armed = Number(executor.net_pnl_pct) >= act;
+              const need = Math.max(act - Number(executor.net_pnl_pct), 0) * 100;
+              return (
+                <span
+                  className="rounded px-2 py-0.5 text-xs font-semibold border border-[var(--color-border)]/50"
+                  style={{
+                    color: armed ? "#f59e0b" : "var(--color-text-muted)",
+                    background: armed ? "rgba(245, 158, 11, 0.12)" : "var(--color-surface)",
+                  }}
+                >
+                  {armed
+                    ? "Trailing armed"
+                    : `Waiting to arm (need ${need.toFixed(2)}% price)`}
+                </span>
+              );
+            })()}
           </div>
 
           {/* Controller ID */}
@@ -627,20 +743,11 @@ export function DetailPanel({
             <h3 className="text-xs font-medium uppercase tracking-wider text-[var(--color-text-muted)]">
               PnL & Volume
             </h3>
-            <div className="grid grid-cols-4 gap-3 text-sm">
+            <div className="grid grid-cols-3 gap-3 text-sm">
               <div>
                 <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Net PnL</div>
                 <div className="font-medium tabular-nums" style={{ color: pnlColor(executor.pnl) }}>
                   {fmtPnl(executor.pnl)}
-                </div>
-              </div>
-              <div>
-                <div className="text-[var(--color-text-muted)] text-xs mb-0.5">PnL %</div>
-                <div
-                  className="font-medium tabular-nums"
-                  style={{ color: executor.net_pnl_pct ? pnlColor(executor.net_pnl_pct) : undefined }}
-                >
-                  {formatPct(executor.net_pnl_pct)}
                 </div>
               </div>
               <div>
@@ -654,6 +761,7 @@ export function DetailPanel({
                 </div>
               </div>
             </div>
+            <BarrierMeters executor={executor} />
           </div>
 
           {/* Position-specific details */}
@@ -663,19 +771,29 @@ export function DetailPanel({
                 Position Details
               </h3>
               <div className="grid grid-cols-2 gap-3 text-sm">
-                {config.stop_loss != null && Number(config.stop_loss) !== -1 && (
+                {(tripleBarrier.stop_loss != null || (config.stop_loss != null && Number(config.stop_loss) !== -1)) && (
                   <div>
-                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Stop Loss</div>
+                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Stop Loss (HB price%)</div>
                     <div className="font-medium tabular-nums text-[var(--color-red)]">
-                      {(Number(config.stop_loss) * 100).toFixed(2)}%
+                      {(Number(tripleBarrier.stop_loss ?? config.stop_loss) * 100).toFixed(2)}%
+                      {config.leverage != null && Number(config.leverage) > 0 && (
+                        <span className="text-[var(--color-text-muted)] font-normal text-xs ml-1">
+                          (≈ {(Number(tripleBarrier.stop_loss ?? config.stop_loss) * Number(config.leverage) * 100).toFixed(1)}% margin)
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
-                {config.take_profit != null && Number(config.take_profit) !== -1 && (
+                {(tripleBarrier.take_profit != null || (config.take_profit != null && Number(config.take_profit) !== -1)) && (
                   <div>
-                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Take Profit</div>
+                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Take Profit (HB price%)</div>
                     <div className="font-medium tabular-nums text-[var(--color-green)]">
-                      {(Number(config.take_profit) * 100).toFixed(2)}%
+                      {(Number(tripleBarrier.take_profit ?? config.take_profit) * 100).toFixed(2)}%
+                      {config.leverage != null && Number(config.leverage) > 0 && (
+                        <span className="text-[var(--color-text-muted)] font-normal text-xs ml-1">
+                          (≈ {(Number(tripleBarrier.take_profit ?? config.take_profit) * Number(config.leverage) * 100).toFixed(1)}% margin)
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -734,9 +852,27 @@ export function DetailPanel({
                 )}
                 {tripleBarrier.take_profit != null && (
                   <div>
-                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Take Profit</div>
+                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Take Profit (HB price%)</div>
                     <div className="font-medium tabular-nums text-[var(--color-green)]">
                       {(Number(tripleBarrier.take_profit) * 100).toFixed(2)}%
+                      {config.leverage != null && Number(config.leverage) > 0 && (
+                        <span className="text-[var(--color-text-muted)] font-normal text-xs ml-1">
+                          (≈ {(Number(tripleBarrier.take_profit) * Number(config.leverage) * 100).toFixed(1)}% margin)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {tripleBarrier.stop_loss != null && (
+                  <div>
+                    <div className="text-[var(--color-text-muted)] text-xs mb-0.5">Stop Loss (HB price%)</div>
+                    <div className="font-medium tabular-nums text-[var(--color-red)]">
+                      {(Number(tripleBarrier.stop_loss) * 100).toFixed(2)}%
+                      {config.leverage != null && Number(config.leverage) > 0 && (
+                        <span className="text-[var(--color-text-muted)] font-normal text-xs ml-1">
+                          (≈ {(Number(tripleBarrier.stop_loss) * Number(config.leverage) * 100).toFixed(1)}% margin)
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}

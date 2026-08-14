@@ -37,6 +37,16 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+def _dev_reload_enabled() -> bool:
+    """Uvicorn --reload for local iteration only. Default off (launchd / production)."""
+    return os.environ.get("CONDOR_DEV_RELOAD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _get_start_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     """Build the start menu inline keyboard."""
     keyboard = [
@@ -634,16 +644,13 @@ async def _run_dual(application: Application) -> None:
     import utils.config as config_mod
     from condor.web.app import create_app
     from condor.web.ws_manager import get_ws_manager
-    from utils.ngrok_tunnel import (
-        ensure_ngrok_web_url,
-        ngrok_watchdog_loop,
-        stop_ngrok,
+    from utils.public_ingress import (
+        ensure_public_web_url,
+        ingress_watchdog_loop,
+        resolve_ingress_mode,
+        stop_ingress,
     )
-
-    public_url = ensure_ngrok_web_url(WEB_PORT)
-    if public_url:
-        config_mod.WEB_URL = public_url
-        logger.info("Public WEB_URL=%s", public_url)
+    from utils.public_probe import probe_public_health
 
     # Initialize and start the Telegram application
     await application.initialize()
@@ -652,38 +659,96 @@ async def _run_dual(application: Application) -> None:
 
     # Create and start the web server
     web_app = create_app()
+    # CONDOR_DEV_RELOAD defaults false — production/launchd must not auto-reload.
+    # Opt in explicitly: CONDOR_DEV_RELOAD=true (local iteration only).
     config = uvicorn.Config(
         web_app,
         host="0.0.0.0",
         port=WEB_PORT,
         log_level="info",
         access_log=False,
+        reload=_dev_reload_enabled(),
     )
     server = uvicorn.Server(config)
 
     # Start WebSocket manager
     get_ws_manager().start()
 
+    # Handle shutdown signals early so a hung ingress probe can still be interrupted
+    shutdown_event = asyncio.Event()
+
+    def _signal_handler():
+        shutdown_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, _signal_handler)
+
+    # Run uvicorn first so Funnel/ngrok public probes hit a live local listener
+    web_task = asyncio.create_task(server.serve())
+
+    async def _wait_local_live(*, timeout: float = 30.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        local = f"http://127.0.0.1:{WEB_PORT}"
+        while asyncio.get_running_loop().time() < deadline:
+            ok = await asyncio.to_thread(probe_public_health, local, timeout=1.0)
+            if ok:
+                return
+            await asyncio.sleep(0.25)
+        raise RuntimeError(
+            f"Local Condor did not become live on {local} within {timeout:.0f}s"
+        )
+
+    await _wait_local_live()
+
+    ingress_mode = resolve_ingress_mode()
+    try:
+        public_url = await asyncio.to_thread(ensure_public_web_url, WEB_PORT)
+    except Exception:
+        logger.exception(
+            "Public ingress (%s) failed — aborting so TradingView cannot use localhost",
+            ingress_mode,
+        )
+        stop_ingress()
+        server.should_exit = True
+        await web_task
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+        raise
+
+    if public_url:
+        config_mod.WEB_URL = public_url
+        os.environ["WEB_URL"] = public_url
+        logger.info("Public WEB_URL=%s (ingress=%s)", public_url, ingress_mode)
+
     # Notify admin that Condor has started
     from utils.config import ADMIN_USER_ID
 
-    async def _notify_ngrok_reconnected(url: str) -> None:
+    async def _notify_ingress_reconnected(url: str) -> None:
         config_mod.WEB_URL = url
-        logger.info("ngrok reconnected: %s", url)
+        os.environ["WEB_URL"] = url
+        logger.info("public ingress reconnected (%s): %s", ingress_mode, url)
         if not ADMIN_USER_ID:
             return
         try:
             await application.bot.send_message(
                 chat_id=int(ADMIN_USER_ID),
-                text=f"ngrok reconnected.\n\nPublic WEB_URL:\n{url}",
+                text=(
+                    f"public ingress reconnected (ingress={ingress_mode}).\n\n"
+                    f"Public WEB_URL:\n{url}"
+                ),
             )
         except Exception as e:
-            logger.warning("Failed to send ngrok reconnect notice: %s", e)
+            logger.warning("Failed to send ingress reconnect notice: %s", e)
 
     if ADMIN_USER_ID:
         online_text = "Condor is online and ready."
         if public_url:
-            online_text += f"\n\nPublic WEB_URL:\n{public_url}\n(use Webhooks UI to copy TradingView URLs)"
+            online_text += (
+                f"\n\nPublic WEB_URL:\n{public_url}\n"
+                f"(ingress={ingress_mode}; use Webhooks UI to copy TradingView URLs)"
+            )
         try:
             await application.bot.send_message(
                 chat_id=int(ADMIN_USER_ID),
@@ -694,33 +759,15 @@ async def _run_dual(application: Application) -> None:
 
     logger.info("Starting Condor: Telegram bot + web dashboard on port %s", WEB_PORT)
 
-    # Handle shutdown signals
-    shutdown_event = asyncio.Event()
-
-    def _signal_handler():
-        shutdown_event.set()
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _signal_handler)
-
-    # Run uvicorn as a task
-    web_task = asyncio.create_task(server.serve())
-
     watchdog_task = None
-    if public_url or os.environ.get("NGROK_AUTO", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if ingress_mode in ("ngrok", "funnel"):
         watchdog_task = asyncio.create_task(
-            ngrok_watchdog_loop(
+            ingress_watchdog_loop(
                 WEB_PORT,
                 interval_sec=30.0,
-                on_reconnected=_notify_ngrok_reconnected,
+                on_reconnected=_notify_ingress_reconnected,
             ),
-            name="ngrok-watchdog",
+            name=f"{ingress_mode}-watchdog",
         )
 
     # Wait until shutdown signal
@@ -733,9 +780,11 @@ async def _run_dual(application: Application) -> None:
             await watchdog_task
         except asyncio.CancelledError:
             pass
+    # Reset Funnel / stop ngrok before uvicorn exits so we do not leave a
+    # public hole pointing at a soon-dead :WEB_PORT
+    stop_ingress()
     server.should_exit = True
     await web_task
-    stop_ngrok()
 
     # Graceful Telegram shutdown
     await application.updater.stop()

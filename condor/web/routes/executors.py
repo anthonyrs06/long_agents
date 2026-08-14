@@ -19,6 +19,7 @@ from condor.fetchers.executors import (
     get_executor_fees,
     MAX_EXECUTORS_FETCH,
 )
+from condor.webhook.close_reasons import load_close_reasons, overlay_close_type
 
 router = APIRouter(tags=["executors"])
 
@@ -30,7 +31,7 @@ def _normalize_side(raw: str) -> str:
     return _SIDE_MAP.get(raw, raw.upper() if raw else "")
 
 
-def _build_executor_info(ex: dict) -> ExecutorInfo | None:
+def _build_executor_info(ex: dict, reasons: dict[str, str] | None = None) -> ExecutorInfo | None:
     """Convert a raw executor dict to an ExecutorInfo model.
 
     Handles both REST API format (id, config.type, config.connector_name)
@@ -61,14 +62,24 @@ def _build_executor_info(ex: dict) -> ExecutorInfo | None:
             pass
     current_price = _top_cur if _top_cur > 0 else (_ci_close if _ci_close > 0 else (_held_price if _held_price > 0 else 0.0))
 
+    eid = str(ex.get("id") or ex.get("executor_id") or "")
+    close_reasons = reasons if reasons is not None else load_close_reasons()
+    close_type = overlay_close_type(str(ex.get("close_type") or ""), eid, close_reasons)
+    raw_status = str(ex.get("status") or "").lower()
+    _terminal = {"terminated", "completed", "failed", "stopped", "closed"}
+    if ex.get("is_active") is False or raw_status in _terminal:
+        status = raw_status if raw_status in _terminal else "terminated"
+    else:
+        status = raw_status
+
     return ExecutorInfo(
-        id=str(ex.get("id") or ex.get("executor_id") or ""),
+        id=eid,
         type=get_executor_type(ex),
         connector=config.get("connector_name") or ex.get("connector_name") or ex.get("connector") or "",
         trading_pair=config.get("trading_pair") or ex.get("trading_pair") or "",
         side=_normalize_side(str(custom_info.get("side") or config.get("side") or ex.get("side") or "")),
-        status=(ex.get("status") or "").lower(),
-        close_type=str(ex.get("close_type") or "").lower(),
+        status=status,
+        close_type=close_type,
         pnl=get_executor_pnl(ex),
         volume=get_executor_volume(ex),
         timestamp=float(config.get("timestamp") or ex.get("timestamp") or 0),
@@ -81,6 +92,16 @@ def _build_executor_info(ex: dict) -> ExecutorInfo | None:
         custom_info=custom_info,
         config=ex.get("config", {}),
     )
+
+
+def _map_executor_infos(raw_list: list) -> list[ExecutorInfo]:
+    reasons = load_close_reasons()
+    items: list[ExecutorInfo] = []
+    for ex in raw_list:
+        info = _build_executor_info(ex, reasons)
+        if info:
+            items.append(info)
+    return items
 
 
 
@@ -132,12 +153,7 @@ async def list_executors(
 
     executors_list = _extract_executors_list(result)
 
-    items: list[ExecutorInfo] = []
-    for ex in executors_list:
-        info = _build_executor_info(ex)
-        if info:
-            items.append(info)
-    return items
+    return _map_executor_infos(executors_list)
 
 
 @router.get("/servers/{name}/executors/page")
@@ -173,11 +189,7 @@ async def list_executors_page(
         if cached is not None:
             all_executors = _extract_executors_list(cached)
             page = all_executors[:limit]
-            items: list[ExecutorInfo] = []
-            for ex in page:
-                info = _build_executor_info(ex)
-                if info:
-                    items.append(info)
+            items = _map_executor_infos(page)
             has_more = len(all_executors) > limit
             return {
                 "executors": items,
@@ -194,11 +206,7 @@ async def list_executors_page(
             all_executors = _extract_executors_list(cached)
             offset = int(cursor.replace("__sds_offset__", ""))
             page = all_executors[offset : offset + limit]
-            items = []
-            for ex in page:
-                info = _build_executor_info(ex)
-                if info:
-                    items.append(info)
+            items = _map_executor_infos(page)
             next_offset = offset + limit
             has_more = next_offset < len(all_executors)
             return {
@@ -236,11 +244,7 @@ async def list_executors_page(
     if len(page) < limit:
         next_cursor = None
 
-    items = []
-    for ex in page:
-        info = _build_executor_info(ex)
-        if info:
-            items.append(info)
+    items = _map_executor_infos(page)
     return {"executors": items, "next_cursor": next_cursor or None}
 
 
@@ -283,9 +287,9 @@ async def stop_executor_endpoint(
 
     client = await cm.get_client(name)
 
-    from condor.fetchers.executors import stop_executor
+    from condor.fetchers.executors import ensure_executor_stopped
 
-    result = await stop_executor(client, executor_id, keep_position=keep_position)
+    result = await ensure_executor_stopped(client, executor_id, keep_position=keep_position)
     if isinstance(result, dict) and result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("message", "Failed to stop executor"))
     return {"status": "ok", "result": result}

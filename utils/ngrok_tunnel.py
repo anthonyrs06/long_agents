@@ -25,6 +25,38 @@ def _auto_enabled() -> bool:
     return os.environ.get("NGROK_AUTO", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_reserved_domain() -> str | None:
+    """Require a reserved ngrok domain for production auto-ngrok.
+
+    Returns the reserved domain when ``NGROK_DOMAIN`` is set.
+    Returns ``None`` only when ``NGROK_ALLOW_EPHEMERAL`` opts into ephemeral URLs
+    (logs a loud warning — TradingView URLs will break on reconnect).
+
+    Raises:
+        RuntimeError: if neither ``NGROK_DOMAIN`` nor ``NGROK_ALLOW_EPHEMERAL`` is set.
+    """
+    domain = os.environ.get("NGROK_DOMAIN", "").strip() or None
+    if domain:
+        return domain
+    if _truthy_env("NGROK_ALLOW_EPHEMERAL"):
+        logger.warning(
+            "NGROK_ALLOW_EPHEMERAL is set: using an ephemeral ngrok URL. "
+            "TradingView webhooks will break when the URL changes after reconnect. "
+            "Set NGROK_DOMAIN to a reserved domain for unattended / production use."
+        )
+        return None
+    raise RuntimeError(
+        "NGROK_AUTO requires NGROK_DOMAIN (a reserved ngrok domain) for stable "
+        "TradingView webhooks. Set NGROK_DOMAIN=your-name.ngrok-free.app, or set "
+        "NGROK_ALLOW_EPHEMERAL=true to opt into ephemeral URLs (not recommended "
+        "for unattended use)."
+    )
+
+
 def build_ngrok_command(port: int, domain: str | None = None) -> list[str]:
     cmd = ["ngrok", "http"]
     if domain:
@@ -138,13 +170,13 @@ def _apply_web_url(public_url: str) -> str:
     return public_url
 
 
-def ensure_ngrok_web_url(port: int) -> str | None:
-    """If NGROK_AUTO is enabled, start ngrok and set os.environ['WEB_URL']."""
+def ensure_ngrok_web_url(port: int, *, force: bool = False) -> str | None:
+    """If NGROK_AUTO is enabled (or ``force``), start ngrok and set WEB_URL."""
     global _proc
-    if not _auto_enabled():
+    if not force and not _auto_enabled():
         return None
 
-    domain = os.environ.get("NGROK_DOMAIN", "").strip() or None
+    domain = require_reserved_domain()
     _proc = start_ngrok(port, domain=domain)
     try:
         public_url = wait_for_public_url()
@@ -155,17 +187,17 @@ def ensure_ngrok_web_url(port: int) -> str | None:
     return _apply_web_url(public_url)
 
 
-def restart_ngrok_if_needed(port: int) -> str | None:
+def restart_ngrok_if_needed(port: int, *, force: bool = False) -> str | None:
     """If auto-ngrok is unhealthy, restart and return the new public URL (else None)."""
     global _proc
-    if not _auto_enabled():
+    if not force and not _auto_enabled():
         return None
     if is_tunnel_healthy():
         return None
 
     logger.warning("ngrok tunnel unhealthy — restarting")
     stop_ngrok()
-    domain = os.environ.get("NGROK_DOMAIN", "").strip() or None
+    domain = require_reserved_domain()
     _proc = start_ngrok(port, domain=domain)
     try:
         public_url = wait_for_public_url()
@@ -180,12 +212,13 @@ async def ngrok_watchdog_loop(
     *,
     interval_sec: float = 30.0,
     on_reconnected=None,
+    force: bool = False,
 ) -> None:
     """Periodically restart ngrok if the tunnel drops. Cancel via task.cancel()."""
     while True:
         await asyncio.sleep(interval_sec)
         try:
-            url = await asyncio.to_thread(restart_ngrok_if_needed, port)
+            url = await asyncio.to_thread(restart_ngrok_if_needed, port, force=force)
         except Exception:
             logger.exception("ngrok watchdog restart failed")
             continue

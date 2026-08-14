@@ -6,11 +6,24 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
+from condor.webhook.intervals import candle_key, normalize_chart_interval
+
 
 class OppositeSignalPolicy(str, Enum):
     CLOSE_AND_FLIP = "close_and_flip"
     BLOCK = "block"
     IGNORE = "ignore"
+
+
+class FlipMode(str, Enum):
+    """How close_and_flip interacts with Hyperliquid one-way netting.
+
+    hl_native: stop manager with keep_position=True; new OPEN is the flatten/reverse — default.
+    sequential: stop-close (reduce-only), wait until HL flat, then OPEN.
+    """
+
+    HL_NATIVE = "hl_native"
+    SEQUENTIAL = "sequential"
 
 
 @dataclass
@@ -60,8 +73,10 @@ class WebhookStrategy:
     controller_id: str = ""
     time_limit_sec: int | None = None
     on_opposite_signal: OppositeSignalPolicy = OppositeSignalPolicy.CLOSE_AND_FLIP
+    flip_mode: FlipMode = FlipMode.HL_NATIVE
     max_open_positions: int = 1
     cooldown_sec: int = 300
+    chart_interval: str = ""
     enabled: bool = True
     dry_run: bool = False
     account_name: str = "master_account"
@@ -72,12 +87,16 @@ class WebhookStrategy:
             self.controller_id = f"tv_webhook_{self.strategy_id}"
         if isinstance(self.on_opposite_signal, str):
             self.on_opposite_signal = OppositeSignalPolicy(self.on_opposite_signal)
+        if isinstance(self.flip_mode, str):
+            self.flip_mode = FlipMode(self.flip_mode)
         if isinstance(self.trailing_stop, dict):
             self.trailing_stop = TrailingStop(**self.trailing_stop)
         if isinstance(self.context, dict):
             self.context = ContextPrefs(**{
                 k: v for k, v in self.context.items() if k in ContextPrefs.__dataclass_fields__
             })
+        if self.chart_interval:
+            self.chart_interval = normalize_chart_interval(self.chart_interval)
 
     @property
     def notional_quote(self) -> float:
@@ -100,8 +119,10 @@ class WebhookStrategy:
             "controller_id": self.controller_id,
             "time_limit_sec": self.time_limit_sec,
             "on_opposite_signal": self.on_opposite_signal.value,
+            "flip_mode": self.flip_mode.value,
             "max_open_positions": self.max_open_positions,
             "cooldown_sec": self.cooldown_sec,
+            "chart_interval": self.chart_interval,
             "enabled": self.enabled,
             "dry_run": self.dry_run,
             "account_name": self.account_name,
@@ -117,6 +138,7 @@ class WebhookStrategy:
     def to_storage_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["on_opposite_signal"] = self.on_opposite_signal.value
+        d["flip_mode"] = self.flip_mode.value
         d["trailing_stop"] = self.trailing_stop.to_dict()
         d["context"] = self.context.to_dict()
         # Derived notional for older readers / audits (margin_quote is source of truth).
@@ -140,6 +162,15 @@ def validate_strategy(strategy: WebhookStrategy) -> None:
         raise ValueError("max_open_positions must be >= 1")
     if strategy.cooldown_sec < 0:
         raise ValueError("cooldown_sec must be >= 0")
+    if isinstance(strategy.flip_mode, str):
+        strategy.flip_mode = FlipMode(strategy.flip_mode)
+    if strategy.flip_mode not in FlipMode:
+        raise ValueError("flip_mode must be sequential or hl_native")
+    if strategy.chart_interval:
+        strategy.chart_interval = normalize_chart_interval(strategy.chart_interval)
+        key = candle_key(strategy.chart_interval)
+        if key and key not in strategy.context.candles_raw:
+            strategy.context.candles_raw = list(strategy.context.candles_raw) + [key]
     # Force HA/TT on for retros
     strategy.context.heikin_ashi = True
     strategy.context.target_trend = True
@@ -169,6 +200,8 @@ def strategy_from_dict(data: dict[str, Any]) -> WebhookStrategy:
     payload.pop("notional_quote", None)
     known = set(WebhookStrategy.__dataclass_fields__)
     filtered = {k: v for k, v in payload.items() if k in known}
+    if "flip_mode" in filtered and isinstance(filtered["flip_mode"], str):
+        filtered["flip_mode"] = FlipMode(filtered["flip_mode"])
     strategy = WebhookStrategy(**filtered)
     validate_strategy(strategy)
     return strategy

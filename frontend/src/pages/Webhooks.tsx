@@ -26,6 +26,7 @@ import {
 import { WebhookActivity } from "@/components/webhooks/WebhookActivity";
 import { WebhookSetupPanel } from "@/components/webhooks/WebhookSetupPanel";
 import { diffStrategyForm, isFormDirty } from "@/components/webhooks/diffStrategyForm";
+import { chartIntervalLabel } from "@/lib/chart-interval";
 import {
   STATUS_STYLES,
   relativeTime,
@@ -358,7 +359,11 @@ export function Webhooks() {
                       <StatusBadge status={st} />
                     </div>
                     <p className="mt-1 truncate text-[10px] text-[var(--color-text-muted)]">
-                      {s.trading_pair} · ${s.margin_quote}×{s.leverage}x
+                      {s.trading_pair}
+                      {chartIntervalLabel(s.chart_interval)
+                        ? ` · ${chartIntervalLabel(s.chart_interval)}`
+                        : ""}{" "}
+                      · ${s.margin_quote}×{s.leverage}x
                     </p>
                     <p className="mt-0.5 text-[10px] text-[var(--color-text-muted)]/80">
                       {relativeTime(s.last_event_ts)}
@@ -441,7 +446,11 @@ export function Webhooks() {
                     </code>
                   </div>
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    {selected.trading_pair} · margin ${selected.margin_quote} × {selected.leverage}x ≈ $
+                    {selected.trading_pair}
+                    {chartIntervalLabel(selected.chart_interval)
+                      ? ` · ${chartIntervalLabel(selected.chart_interval)}`
+                      : ""}{" "}
+                    · margin ${selected.margin_quote} × {selected.leverage}x ≈ $
                     {selected.notional_quote}
                     {isLive ? ` · ${selected.open_executor_count} open` : ""}
                     {selected.open_lookup_error ? (
@@ -594,6 +603,7 @@ export function Webhooks() {
                   webhookUrl={selected.webhook_url}
                   secret={revealedSecret || selected.secret}
                   tradingPair={selected.trading_pair || form.trading_pair}
+                  chartInterval={selected.chart_interval || form.chart_interval}
                   rotatePending={rotateMut.isPending}
                   onRotate={() =>
                     setConfirmAction({

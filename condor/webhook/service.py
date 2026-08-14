@@ -9,12 +9,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from condor.webhook.close_reasons import SIGNAL_FLIP, record_close_reasons
 from condor.webhook.executor_config import build_position_executor_config
 from condor.webhook.idempotency import IdempotencyStore
+from condor.webhook.intervals import interval_event_fields
+from condor.webhook.flip_flat import wait_until_exchange_flat
 from condor.webhook.ledger import TradeLedger
-from condor.webhook.models import WebhookStrategy
+from condor.webhook.models import FlipMode, WebhookStrategy
+from condor.webhook.open_set import open_ids_from_ledger, resolve_open_executors
 from condor.webhook.opposite import OppositeDecision, decide_opposite_signal
 from condor.webhook.parse import ParseError, parse_tradingview_alert
+from condor.webhook.sides import executor_side_from_dict
 
 log = logging.getLogger(__name__)
 
@@ -22,18 +27,14 @@ CreateExecutorFn = Callable[..., Awaitable[dict[str, Any]]]
 StopExecutorFn = Callable[..., Awaitable[dict[str, Any]]]
 ListOpenFn = Callable[..., Awaitable[list[dict[str, Any]]]]
 GetMidFn = Callable[..., Awaitable[float]]
+GetDetailFn = Callable[..., Awaitable[dict[str, Any] | None]]
 CaptureContextFn = Callable[..., Any]
+FetchPositionsFn = Callable[..., Awaitable[list[dict[str, Any]]]]
 
 
 def _executor_side(ex: dict[str, Any]) -> int | None:
-    cfg = ex.get("config") or ex
-    side = cfg.get("side")
-    if side is None:
-        return None
-    try:
-        return int(side)
-    except (TypeError, ValueError):
-        return None
+    """Normalize HB BUY/SELL/1/2 sides for opposite-signal decisions."""
+    return executor_side_from_dict(ex)
 
 
 def _executor_id(ex: dict[str, Any]) -> str:
@@ -57,7 +58,9 @@ class WebhookEntryService:
         stop_executor: StopExecutorFn | None = None,
         get_mid_price: GetMidFn | None = None,
         list_open_executors: ListOpenFn | None = None,
+        get_executor_detail: GetDetailFn | None = None,
         capture_context: CaptureContextFn | None = None,
+        fetch_positions: FetchPositionsFn | None = None,
         idempotency: IdempotencyStore | None = None,
         flip_timeout_sec: float = 30.0,
         flip_poll_sec: float = 0.5,
@@ -67,7 +70,9 @@ class WebhookEntryService:
         self.stop_executor = stop_executor
         self.get_mid_price = get_mid_price
         self.list_open_executors = list_open_executors
+        self.get_executor_detail = get_executor_detail
         self.capture_context = capture_context
+        self.fetch_positions = fetch_positions
         root = trades_root or Path("trading_agents") / "webhook_trades"
         self.idempotency = idempotency or IdempotencyStore(root / "_idempotency.json")
         self.flip_timeout_sec = flip_timeout_sec
@@ -94,21 +99,58 @@ class WebhookEntryService:
 
         now = time.time()
         last = self._last_entry_ts.get(strategy.strategy_id, 0)
-        if strategy.cooldown_sec > 0 and (now - last) < strategy.cooldown_sec:
-            # Still allow opposite flip / policy decisions; cooldown only blocks fresh ENTER
-            pass
+        iv = interval_event_fields(
+            alert_interval=alert.interval,
+            chart_interval=strategy.chart_interval,
+        )
 
-        open_ex = []
+        open_ex: list[dict[str, Any]] = []
         if self.list_open_executors:
-            try:
-                open_ex = [
-                    ex
-                    for ex in await self.list_open_executors(strategy=strategy)
-                    if _is_active(ex)
-                ]
-            except Exception:
-                log.exception("list_open_executors failed")
-                open_ex = []
+            memory_ids = open_ids_from_ledger(self.ledger, strategy.strategy_id)
+
+            async def _list_hb(*, strategy: WebhookStrategy | None = None, **_k):
+                return await self.list_open_executors(strategy=strategy)
+
+            async def _detail(*, executor_id: str, strategy: WebhookStrategy | None = None, **_k):
+                if not self.get_executor_detail:
+                    raise RuntimeError("get_executor_detail not configured")
+                return await self.get_executor_detail(
+                    strategy=strategy, executor_id=executor_id
+                )
+
+            open_set = await resolve_open_executors(
+                list_hb=_list_hb,
+                memory_ids=memory_ids,
+                get_detail=_detail if self.get_executor_detail else None,
+                strategy=strategy,
+            )
+            if open_set.fail_closed:
+                log.error("open-set fail-closed: %s", open_set.error)
+                self.ledger.append_event(
+                    strategy.strategy_id,
+                    {
+                        "event": "entry_error",
+                        "reason": "list_open_failed",
+                        "error": open_set.error,
+                        "retryable": True,
+                        "signal": {
+                            "raw": alert.raw,
+                            "parsed": {
+                                "side": alert.side,
+                                "alert_id": alert.alert_id,
+                                "interval": alert.interval,
+                            },
+                        },
+                        **iv,
+                    },
+                )
+                return {
+                    "status": "error",
+                    "error": f"list_open_failed:{open_set.error}",
+                    "retryable": True,
+                    "strategy_id": strategy.strategy_id,
+                }
+            open_ex = [ex for ex in open_set.executors if _is_active(ex)]
 
         open_sides = [s for s in (_executor_side(ex) for ex in open_ex) if s is not None]
         decision = decide_opposite_signal(
@@ -132,7 +174,15 @@ class WebhookEntryService:
                     "trade_id": trade_id,
                     "side": "long" if alert.side == 1 else "short",
                     "opposite_policy": strategy.on_opposite_signal.value,
-                    "signal": {"raw": alert.raw, "parsed": {"side": alert.side, "alert_id": alert.alert_id}},
+                    "signal": {
+                        "raw": alert.raw,
+                        "parsed": {
+                            "side": alert.side,
+                            "alert_id": alert.alert_id,
+                            "interval": alert.interval,
+                        },
+                    },
+                    **iv,
                 },
             )
             return {"status": "ignored_same_side", "strategy_id": strategy.strategy_id}
@@ -146,6 +196,7 @@ class WebhookEntryService:
                     "side": "long" if alert.side == 1 else "short",
                     "opposite_policy": strategy.on_opposite_signal.value,
                     "signal": {"raw": alert.raw},
+                    **iv,
                 },
             )
             return {
@@ -163,13 +214,32 @@ class WebhookEntryService:
                     "trade_id": trade_id,
                     "opposite_policy": strategy.on_opposite_signal.value,
                     "signal": {"raw": alert.raw},
+                    **iv,
                 },
             )
             return {"status": "ignored_same_or_open", "strategy_id": strategy.strategy_id}
 
-        # Cooldown for fresh enters (not flips)
-        if decision == OppositeDecision.ENTER and strategy.cooldown_sec > 0:
-            if (now - last) < strategy.cooldown_sec and last > 0:
+        if decision in (OppositeDecision.ENTER, OppositeDecision.CLOSE_AND_FLIP):
+            if strategy.cooldown_sec > 0 and last > 0 and (now - last) < strategy.cooldown_sec:
+                would = "flip" if decision == OppositeDecision.CLOSE_AND_FLIP else "enter"
+                self.ledger.append_event(
+                    strategy.strategy_id,
+                    {
+                        "event": "cooldown",
+                        "trade_id": trade_id,
+                        "would_have": would,
+                        "retry_after_sec": int(strategy.cooldown_sec - (now - last)),
+                        "signal": {
+                            "raw": alert.raw,
+                            "parsed": {
+                                "side": alert.side,
+                                "alert_id": alert.alert_id,
+                                "interval": alert.interval,
+                            },
+                        },
+                        **iv,
+                    },
+                )
                 return {
                     "status": "cooldown",
                     "strategy_id": strategy.strategy_id,
@@ -177,9 +247,33 @@ class WebhookEntryService:
                 }
 
         if decision == OppositeDecision.CLOSE_AND_FLIP:
-            flip_result = await self._close_open(strategy, open_ex, trade_id)
+            flip_result = await self._close_open(
+                strategy, open_ex, trade_id, incoming_side=alert.side
+            )
             if flip_result.get("status") == "error":
                 return flip_result
+            if int(flip_result.get("remaining_same") or 0) >= strategy.max_open_positions:
+                return {
+                    "status": "unstuck_same_side",
+                    "strategy_id": strategy.strategy_id,
+                    "closed_ids": flip_result.get("closed_ids") or [],
+                }
+            leftover_ids = list(flip_result.get("closed_ids") or [])
+            if (
+                strategy.flip_mode == FlipMode.SEQUENTIAL
+                and leftover_ids
+                and not strategy.dry_run
+            ):
+                flat = await self._wait_until_flat(strategy)
+                if not flat:
+                    return {
+                        "status": "error",
+                        "error": "hl_not_flat",
+                        "strategy_id": strategy.strategy_id,
+                        "closed_ids": leftover_ids,
+                    }
+        else:
+            leftover_ids = []
 
         # Hot path: size from TV price when present (no market round-trip).
         # Only fetch mid when we must.
@@ -193,6 +287,7 @@ class WebhookEntryService:
             return {"status": "error", "error": "unable to resolve mid price"}
 
         cfg = build_position_executor_config(strategy, side=alert.side, mid_price=mid)
+        barrier_conversion = cfg.pop("barrier_conversion", None)
         side_label = "long" if alert.side == 1 else "short"
         base_event = {
             "trade_id": trade_id,
@@ -203,6 +298,7 @@ class WebhookEntryService:
                 "stop_loss": strategy.stop_loss,
                 "trailing_stop": strategy.trailing_stop.to_dict(),
             },
+            "barrier_conversion": barrier_conversion,
             "sizing": {
                 "margin_quote": strategy.margin_quote,
                 "notional_quote": strategy.notional_quote,
@@ -212,8 +308,13 @@ class WebhookEntryService:
             },
             "signal": {
                 "raw": alert.raw,
-                "parsed": {"side": alert.side, "alert_id": alert.alert_id},
+                "parsed": {
+                    "side": alert.side,
+                    "alert_id": alert.alert_id,
+                    "interval": alert.interval,
+                },
             },
+            **iv,
         }
 
         if strategy.dry_run or not self.create_executor:
@@ -278,6 +379,16 @@ class WebhookEntryService:
             entry_status="entered",
             base_event=base_event,
         )
+        if leftover_ids and self.stop_executor:
+            for eid in leftover_ids:
+                if not eid or eid == executor_id:
+                    continue
+                try:
+                    await self.stop_executor(
+                        strategy=strategy, executor_id=eid, keep_position=True
+                    )
+                except Exception:
+                    log.warning("flip reap stop failed eid=%s", eid[:12])
         return {
             "status": "entered",
             "strategy_id": strategy.strategy_id,
@@ -336,7 +447,11 @@ class WebhookEntryService:
         strategy: WebhookStrategy,
         open_ex: list[dict[str, Any]],
         trade_id: str,
+        *,
+        incoming_side: int,
     ) -> dict[str, Any]:
+        opposite = [ex for ex in open_ex if _executor_side(ex) != incoming_side]
+        same_side = [ex for ex in open_ex if _executor_side(ex) == incoming_side]
         if strategy.dry_run or not self.stop_executor:
             self.ledger.append_event(
                 strategy.strategy_id,
@@ -344,44 +459,60 @@ class WebhookEntryService:
                     "event": "flip_close",
                     "status": "dry_run",
                     "trade_id": trade_id,
-                    "closed_ids": [_executor_id(ex) for ex in open_ex],
+                    "closed_ids": [_executor_id(ex) for ex in opposite],
                 },
             )
-            return {"status": "ok"}
+            return {
+                "status": "ok",
+                "closed_ids": [_executor_id(ex) for ex in opposite],
+                "remaining_same": len(same_side),
+            }
 
         closed_ids = []
-        for ex in open_ex:
+        keep_position = strategy.flip_mode == FlipMode.HL_NATIVE
+        for ex in opposite:
             eid = _executor_id(ex)
             if not eid:
                 continue
             try:
-                await self.stop_executor(strategy=strategy, executor_id=eid, keep_position=False)
-                closed_ids.append(eid)
+                result = await self.stop_executor(
+                    strategy=strategy, executor_id=eid, keep_position=keep_position
+                )
             except Exception as e:
                 log.exception("stop_executor failed for %s", eid)
                 return {"status": "error", "error": f"failed to stop {eid}: {e}"}
+            if isinstance(result, dict) and str(result.get("status") or "").lower() == "error":
+                msg = result.get("message") or result.get("error") or "stop failed"
+                return {"status": "error", "error": f"failed to stop {eid}: {msg}"}
+            closed_ids.append(eid)
 
+        record_close_reasons(closed_ids, SIGNAL_FLIP, root=self.ledger.root)
         self.ledger.append_event(
             strategy.strategy_id,
-            {"event": "flip_close", "trade_id": trade_id, "closed_ids": closed_ids},
+            {
+                "event": "flip_close",
+                "trade_id": trade_id,
+                "closed_ids": closed_ids,
+                "flip_mode": strategy.flip_mode.value,
+                "keep_position": keep_position,
+            },
         )
-
-        # Wait until flat
-        deadline = time.time() + self.flip_timeout_sec
-        while time.time() < deadline:
-            if not self.list_open_executors:
-                break
-            remaining = [
-                ex
-                for ex in await self.list_open_executors(strategy=strategy)
-                if _is_active(ex)
-            ]
-            if not remaining:
-                return {"status": "ok"}
-            await asyncio.sleep(self.flip_poll_sec)
-
         return {
-            "status": "error",
-            "error": "flip timeout: open position still present; not opening new side",
-            "trade_id": trade_id,
+            "status": "ok",
+            "closed_ids": closed_ids,
+            "remaining_same": len(same_side),
         }
+
+    async def _wait_until_flat(self, strategy: WebhookStrategy) -> bool:
+        async def _fetch() -> list[dict[str, Any]]:
+            if not self.fetch_positions:
+                raise RuntimeError("fetch_positions not configured")
+            return await self.fetch_positions(strategy=strategy)
+
+        return await wait_until_exchange_flat(
+            connector_name=strategy.connector_name,
+            trading_pair=strategy.trading_pair,
+            fetch_positions=_fetch if self.fetch_positions else None,
+            timeout_sec=self.flip_timeout_sec,
+            poll_sec=self.flip_poll_sec,
+        )

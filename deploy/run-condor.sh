@@ -2,6 +2,9 @@
 # Run Condor for TradingView / local use. Used by launchd and manual starts.
 # caffeinate is ON by default (idle sleep would drop ngrok). Opt out:
 #   CONDOR_CAFFEINATE=false ./deploy/run-condor.sh
+#
+# Logs (launchd): ~/Library/Logs/condor/stdout.log and stderr.log
+# Rotate with newsyslog or an external tool — launchd does not rotate them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,6 +12,9 @@ cd "$ROOT"
 
 # Prefer project uv / python on PATH after brew/uv install
 export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
+
+# Ensure launchd / manual log directory exists (safe no-op if already present)
+mkdir -p "${HOME}/Library/Logs/condor"
 
 CAFFEINATE_ON=1
 case "${CONDOR_CAFFEINATE:-true}" in

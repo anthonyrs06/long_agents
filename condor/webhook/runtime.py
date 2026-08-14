@@ -6,7 +6,12 @@ import logging
 from collections import defaultdict
 from typing import Any
 
-from condor.fetchers.executors import create_executor, fetch_all_executors, stop_executor
+from condor.fetchers.executors import (
+    create_executor,
+    fetch_all_executors,
+    get_executor_detail,
+    stop_executor,
+)
 from condor.webhook.context import capture_trade_context
 from condor.webhook.ledger import TradeLedger, default_trades_root
 from condor.webhook.models import WebhookStrategy
@@ -144,6 +149,13 @@ async def stop_executor_for_strategy(
     return await stop_executor(client, executor_id, keep_position=keep_position)
 
 
+async def get_executor_detail_for_strategy(
+    *, strategy: WebhookStrategy, executor_id: str
+) -> dict[str, Any] | None:
+    client = await _get_client(strategy.server)
+    return await get_executor_detail(client, executor_id)
+
+
 async def list_open_for_strategy(*, strategy: WebhookStrategy) -> list[dict[str, Any]]:
     client = await _get_client(strategy.server)
     try:
@@ -159,43 +171,46 @@ async def list_open_for_strategy(*, strategy: WebhookStrategy) -> list[dict[str,
     return [ex for ex in items if _is_open_executor(ex)]
 
 
-async def get_mid_for_strategy(*, strategy: WebhookStrategy) -> float:
-    client = await _get_client(strategy.server)
-    # Try common market price endpoints
-    for method_name in ("get_price", "get_prices", "get_ticker"):
-        market = getattr(getattr(client, "market", None), method_name, None)
-        if market is None:
-            continue
-        try:
-            result = await market(
-                connector_name=strategy.connector_name,
-                trading_pair=strategy.trading_pair,
-            )
-            if isinstance(result, (int, float)):
-                return float(result)
-            if isinstance(result, dict):
-                for key in ("mid_price", "price", "last", "close"):
-                    if result.get(key) is not None:
-                        return float(result[key])
-        except Exception:
-            continue
+async def fetch_positions_for_strategy(*, strategy: WebhookStrategy) -> list[dict[str, Any]]:
+    from condor.fetchers.positions import fetch_positions
 
-    # Fallback: last candle close
+    client = await _get_client(strategy.server)
+    return await fetch_positions(client)
+
+
+async def get_mid_for_strategy(*, strategy: WebhookStrategy) -> float:
+    from condor.fetchers.market_data import fetch_current_price
+
+    client = await _get_client(strategy.server)
     try:
-        candles = await client.market.get_candles(
-            connector=strategy.connector_name,
-            trading_pair=strategy.trading_pair,
+        price = await fetch_current_price(
+            client, strategy.connector_name, strategy.trading_pair
+        )
+        if price is not None and float(price) > 0:
+            return float(price)
+    except Exception:
+        log.exception("fetch_current_price failed for %s", strategy.trading_pair)
+
+    # Fallback: last candle close via market_data
+    try:
+        from condor.fetchers.market_data import fetch_candles
+
+        result = await fetch_candles(
+            client,
+            strategy.connector_name,
+            strategy.trading_pair,
             interval="1m",
             max_records=2,
         )
-        if isinstance(candles, list) and candles:
-            last = candles[-1]
+        if isinstance(result, dict):
+            rows = result.get("data") or result.get("candles") or []
+        elif isinstance(result, list):
+            rows = result
+        else:
+            rows = []
+        if rows:
+            last = rows[-1]
             return float(last.get("close") or last.get("c") or 0)
-        if isinstance(candles, dict):
-            rows = candles.get("candles") or candles.get("data") or []
-            if rows:
-                last = rows[-1]
-                return float(last.get("close") or last.get("c") or 0)
     except Exception:
         log.exception("candle mid fallback failed")
     return 0.0
@@ -211,39 +226,40 @@ async def fetch_candles_for_context(
 def build_entry_service(server_name: str | None = None) -> WebhookEntryService:
     """Build a service; candle fetches use each strategy's server."""
 
-    async def fetch_candles(*, connector: str, trading_pair: str, interval: str, max_records: int = 650, strategy: WebhookStrategy | None = None, **_):
-        # strategy injected via capture wrapper
-        return []
-
     async def capture(strategy: WebhookStrategy, *, mid: float):
+        from condor.fetchers.market_data import fetch_candles as _fetch_candles_api
+
         client = await _get_client(strategy.server)
 
         async def _candles(*, connector: str, trading_pair: str, interval: str, max_records: int = 650):
             try:
-                result = await client.market.get_candles(
-                    connector=connector,
-                    trading_pair=trading_pair,
+                result = await _fetch_candles_api(
+                    client,
+                    connector,
+                    trading_pair,
                     interval=interval,
                     max_records=max_records,
                 )
             except Exception:
-                try:
-                    result = await client.market.get_candles(
-                        connector_name=connector,
-                        trading_pair=trading_pair,
-                        interval=interval,
-                        max_records=max_records,
-                    )
-                except Exception:
-                    return []
+                log.exception(
+                    "context candle fetch failed %s %s %s", connector, trading_pair, interval
+                )
+                return []
+            if not result:
+                return []
             if isinstance(result, list):
                 return result
             if isinstance(result, dict):
-                return result.get("candles") or result.get("data") or []
+                return list(result.get("data") or result.get("candles") or [])
             return []
 
         async def _book(*, connector: str, trading_pair: str):
             try:
+                md = getattr(client, "market_data", None)
+                if md is not None and hasattr(md, "get_order_book"):
+                    return await md.get_order_book(
+                        connector_name=connector, trading_pair=trading_pair
+                    )
                 return await client.market.get_order_book(
                     connector=connector, trading_pair=trading_pair
                 )
@@ -252,15 +268,27 @@ def build_entry_service(server_name: str | None = None) -> WebhookEntryService:
 
         async def _funding(*, connector: str, trading_pair: str):
             try:
+                md = getattr(client, "market_data", None)
+                if md is not None and hasattr(md, "get_funding_info"):
+                    return await md.get_funding_info(
+                        connector_name=connector, trading_pair=trading_pair
+                    )
                 return await client.market.get_funding_info(
                     connector=connector, trading_pair=trading_pair
                 )
             except Exception:
                 return {}
 
+        resolved_mid = mid
+        if not resolved_mid:
+            try:
+                resolved_mid = await get_mid_for_strategy(strategy=strategy)
+            except Exception:
+                resolved_mid = mid
+
         return await capture_trade_context(
             strategy,
-            mid=mid,
+            mid=resolved_mid,
             fetch_candles=_candles,
             fetch_order_book=_book,
             fetch_funding=_funding,
@@ -272,5 +300,7 @@ def build_entry_service(server_name: str | None = None) -> WebhookEntryService:
         stop_executor=stop_executor_for_strategy,
         get_mid_price=get_mid_for_strategy,
         list_open_executors=list_open_for_strategy,
+        get_executor_detail=get_executor_detail_for_strategy,
         capture_context=capture,
+        fetch_positions=fetch_positions_for_strategy,
     )

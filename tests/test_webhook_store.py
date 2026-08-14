@@ -76,6 +76,26 @@ def test_public_dict_includes_secret_for_ui():
     assert "secret_hash" not in pub
 
 
+def test_create_and_update_preserve_zero_cooldown(tmp_path):
+    store = StrategyStore(tmp_path)
+    strategy, _ = store.create(_payload(cooldown_sec=0))
+    assert strategy.cooldown_sec == 0
+    reloaded = store.get("tv_btc")
+    assert reloaded.cooldown_sec == 0
+    raw = (tmp_path / "tv_btc.yml").read_text(encoding="utf-8")
+    assert "cooldown_sec: 0" in raw
+    updated = store.update("tv_btc", {"name": "Still zero", "cooldown_sec": 0})
+    assert updated.cooldown_sec == 0
+    assert store.get("tv_btc").cooldown_sec == 0
+
+
+def test_strategy_from_dict_zero_cooldown_is_not_default_300():
+    from condor.webhook.models import strategy_from_dict
+
+    s = strategy_from_dict(_payload(cooldown_sec=0))
+    assert s.cooldown_sec == 0
+
+
 def test_create_persists_margin_quote(tmp_path):
     store = StrategyStore(tmp_path)
     strategy, _ = store.create(_payload(margin_quote=1.0, leverage=30))

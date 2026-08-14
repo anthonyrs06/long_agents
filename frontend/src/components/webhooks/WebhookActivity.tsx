@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   ChevronDown,
@@ -11,8 +11,10 @@ import {
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import { api, type WebhookTradeEvent } from "@/lib/api";
+import { api, type WebhookQueueStatus, type WebhookTradeEvent } from "@/lib/api";
 import { relativeTime } from "@/components/webhooks/strategyStatus";
+
+const RETRYABLE_STATES = new Set(["dead_letter", "reconcile_required", "rejected"]);
 
 function sideLabel(side: WebhookTradeEvent["side"]): string {
   if (side === 1 || side === "1" || side === "long" || side === "buy") return "long";
@@ -27,6 +29,12 @@ function alertIdFrom(e: WebhookTradeEvent): string | undefined {
   return signal?.parsed?.alert_id;
 }
 
+function alertState(e: WebhookTradeEvent): string {
+  if (typeof e.state === "string" && e.state) return e.state;
+  if (e.status != null) return String(e.status);
+  return "";
+}
+
 function payloadForEvent(e: WebhookTradeEvent): { label: string; value: unknown } | null {
   const signal = e.signal as { raw?: unknown } | undefined;
   if (signal?.raw != null && typeof signal.raw === "object") {
@@ -38,11 +46,81 @@ function payloadForEvent(e: WebhookTradeEvent): { label: string; value: unknown 
   return null;
 }
 
+function formatAgeSec(age: number | null | undefined): string {
+  if (age == null || !Number.isFinite(age)) return "—";
+  if (age < 60) return `${Math.round(age)}s`;
+  if (age < 3600) return `${Math.round(age / 60)}m`;
+  return `${(age / 3600).toFixed(1)}h`;
+}
+
 export function describeEvent(e: WebhookTradeEvent): { title: string; detail: string } {
   const side = sideLabel(e.side);
   const sideBit = side ? ` ${side}` : "";
   const status = e.status != null ? String(e.status) : "";
   const event = e.event ?? "event";
+
+  if (event === "alert") {
+    const state = alertState(e);
+    const err =
+      typeof e.terminal_error === "string" && e.terminal_error
+        ? e.terminal_error
+        : "";
+    const retryBit =
+      typeof e.retry_count === "number" && e.retry_count > 0
+        ? ` Retries: ${e.retry_count}.`
+        : "";
+    switch (state) {
+      case "accepted":
+        return {
+          title: "Alert accepted",
+          detail: "Durable inbox accepted the TradingView alert; waiting for the worker.",
+        };
+      case "processing":
+        return {
+          title: "Alert processing",
+          detail: "Worker holds a lease and is executing this alert.",
+        };
+      case "submitted":
+        return {
+          title: "Alert submitted",
+          detail: "Create request sent to Hummingbot; awaiting confirmation.",
+        };
+      case "executed":
+        return {
+          title: "Alert executed",
+          detail: "Lifecycle completed (live create, shadow, or dry-run).",
+        };
+      case "retry_wait":
+        return {
+          title: "Alert waiting to retry",
+          detail: (err ? `${err}.` : "Transient failure — scheduled for retry.") + retryBit,
+        };
+      case "dead_letter":
+        return {
+          title: "Alert dead-lettered",
+          detail:
+            (err ? `${err}.` : "Exhausted retries or unrecoverable failure.") +
+            " Manual retry available.",
+        };
+      case "rejected":
+        return {
+          title: "Alert rejected",
+          detail: (err ? `${err}.` : "Policy or validation rejected this alert.") + " Manual retry available.",
+        };
+      case "reconcile_required":
+        return {
+          title: "Alert needs reconcile",
+          detail:
+            (err ? `${err}.` : "Ambiguous Hummingbot create — do not blind resubmit.") +
+            " Manual retry available after review.",
+        };
+      default:
+        return {
+          title: state ? `Alert ${state.replace(/_/g, " ")}` : "Alert",
+          detail: err || "Durable webhook alert event.",
+        };
+    }
+  }
 
   switch (event) {
     case "entry":
@@ -105,6 +183,15 @@ export function describeEvent(e: WebhookTradeEvent): { title: string; detail: st
         title: "Duplicate alert",
         detail: "Same alert_id already processed — skipped.",
       };
+    case "cooldown": {
+      const would = e.would_have != null ? String(e.would_have) : "entry";
+      const retry =
+        typeof e.retry_after_sec === "number" ? ` Retry in ${e.retry_after_sec}s.` : "";
+      return {
+        title: "Cooldown",
+        detail: `Skipped ${would} — still inside the chart-interval cooldown.${retry}`,
+      };
+    }
     default:
       return {
         title: event.replace(/_/g, " "),
@@ -113,7 +200,55 @@ export function describeEvent(e: WebhookTradeEvent): { title: string; detail: st
   }
 }
 
-function statusBadge(e: WebhookTradeEvent): { label: string; className: string } | null {
+export function statusBadge(e: WebhookTradeEvent): { label: string; className: string } | null {
+  if ((e.event ?? "") === "alert") {
+    const state = alertState(e);
+    switch (state) {
+      case "accepted":
+        return {
+          label: "accepted",
+          className: "bg-[var(--color-text-muted)]/15 text-[var(--color-text-muted)]",
+        };
+      case "processing":
+        return {
+          label: "processing",
+          className: "bg-[var(--color-primary)]/15 text-[var(--color-primary)]",
+        };
+      case "submitted":
+        return {
+          label: "submitted",
+          className: "bg-sky-500/15 text-sky-400",
+        };
+      case "executed":
+        return {
+          label: "executed",
+          className: "bg-emerald-500/15 text-emerald-400",
+        };
+      case "retry_wait":
+        return {
+          label: "retry",
+          className: "bg-amber-500/15 text-amber-400",
+        };
+      case "dead_letter":
+        return {
+          label: "dead letter",
+          className: "bg-[var(--color-red)]/15 text-[var(--color-red)]",
+        };
+      case "rejected":
+        return {
+          label: "rejected",
+          className: "bg-[var(--color-red)]/15 text-[var(--color-red)]",
+        };
+      case "reconcile_required":
+        return {
+          label: "reconcile",
+          className: "bg-amber-500/15 text-amber-400",
+        };
+      default:
+        break;
+    }
+  }
+
   const status = e.status != null ? String(e.status) : "";
   const event = e.event ?? "";
   if (status === "dry_run" || (event === "entry_context" && status === "dry_run")) {
@@ -147,6 +282,35 @@ function statusBadge(e: WebhookTradeEvent): { label: string; className: string }
     };
   }
   return null;
+}
+
+function QueueStrip({ queue }: { queue: WebhookQueueStatus }) {
+  return (
+    <div
+      className="flex flex-wrap gap-x-3 gap-y-1 rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)] px-2.5 py-1.5 text-[10px] text-[var(--color-text-muted)]"
+      aria-label="Webhook queue status"
+    >
+      <span>
+        pending <span className="text-[var(--color-text)]">{queue.pending_count}</span>
+      </span>
+      <span>
+        processing <span className="text-[var(--color-text)]">{queue.processing_count}</span>
+      </span>
+      <span>
+        retry <span className="text-[var(--color-text)]">{queue.retry_count}</span>
+      </span>
+      <span>
+        dead-letter{" "}
+        <span className="text-[var(--color-text)]">{queue.dead_letter_count}</span>
+      </span>
+      <span>
+        oldest age{" "}
+        <span className="text-[var(--color-text)]">
+          {formatAgeSec(queue.oldest_queued_age_sec)}
+        </span>
+      </span>
+    </div>
+  );
 }
 
 function EventPayload({ event }: { event: WebhookTradeEvent }) {
@@ -222,6 +386,37 @@ function EventPayload({ event }: { event: WebhookTradeEvent }) {
   );
 }
 
+function ManualRetryButton({
+  requestId,
+  disabled,
+  onRetry,
+}: {
+  strategyId: string;
+  requestId: string;
+  disabled?: boolean;
+  onRetry: (requestId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={`Retry alert ${requestId}`}
+      onClick={() => {
+        if (
+          window.confirm(
+            `Re-queue alert ${requestId} for another attempt? Confirm only after reviewing Hummingbot state.`,
+          )
+        ) {
+          onRetry(requestId);
+        }
+      }}
+      className="mt-1.5 rounded border border-amber-500/40 px-2 py-0.5 text-[10px] font-medium text-amber-400 hover:bg-amber-500/10 disabled:opacity-50"
+    >
+      Manual Retry
+    </button>
+  );
+}
+
 export function WebhookActivity({
   strategyId,
   controllerId,
@@ -239,15 +434,24 @@ export function WebhookActivity({
   refetchIntervalMs?: number;
   webhookUrl?: string;
 }) {
+  const queryClient = useQueryClient();
   const interval = refetchIntervalMs ?? (isLive ? 5_000 : 30_000);
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ["webhook-strategy-trades", strategyId],
     queryFn: () => api.listWebhookStrategyTrades(strategyId, 100),
     enabled: !!strategyId,
     refetchInterval: interval,
   });
 
+  const retryMutation = useMutation({
+    mutationFn: (requestId: string) => api.retryWebhookAlert(strategyId, requestId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["webhook-strategy-trades", strategyId] });
+    },
+  });
+
   const events = data?.events ?? [];
+  const queue = data?.queue;
   const latest = events[0];
   const latestDesc = latest ? describeEvent(latest) : null;
   const executorsHref = controllerId
@@ -279,6 +483,8 @@ export function WebhookActivity({
           Refresh
         </button>
       </div>
+
+      {queue && <QueueStrip queue={queue} />}
 
       {latestDesc && latest && (
         <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2">
@@ -328,6 +534,21 @@ export function WebhookActivity({
         <div className="flex justify-center py-6 text-[var(--color-text-muted)]">
           <Loader2 className="h-4 w-4 animate-spin" />
         </div>
+      ) : isError ? (
+        <div className="space-y-2 rounded bg-[var(--color-bg)] px-2 py-6 text-center text-[11px] text-[var(--color-text-muted)]">
+          <p className="text-[var(--color-red)]">
+            Dependency error — could not load webhook activity
+            {error instanceof Error && error.message ? `: ${error.message}` : "."}
+          </p>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="inline-flex items-center gap-1 text-[var(--color-primary)] hover:underline"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Retry
+          </button>
+        </div>
       ) : events.length === 0 ? (
         <div className="space-y-2 rounded bg-[var(--color-bg)] px-2 py-6 text-center text-[11px] text-[var(--color-text-muted)]">
           <p>
@@ -352,9 +573,14 @@ export function WebhookActivity({
             const { title, detail } = describeEvent(e);
             const badge = statusBadge(e);
             const aid = alertIdFrom(e);
+            const state = alertState(e);
+            const canRetry =
+              (e.event ?? "") === "alert" &&
+              typeof e.request_id === "string" &&
+              RETRYABLE_STATES.has(state);
             return (
               <li
-                key={`${e.ts ?? ""}-${e.event ?? ""}-${aid ?? ""}-${i}`}
+                key={`${e.ts ?? ""}-${e.event ?? ""}-${e.request_id ?? aid ?? ""}-${i}`}
                 className="rounded bg-[var(--color-bg)] px-2.5 py-2 text-[11px]"
               >
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -364,12 +590,21 @@ export function WebhookActivity({
                   {badge && (
                     <span className={`rounded px-1.5 py-0.5 ${badge.className}`}>{badge.label}</span>
                   )}
+                  {e.interval_mismatch === true && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-400">
+                      interval mismatch
+                      {e.alert_interval != null || e.chart_interval != null
+                        ? ` (${String(e.alert_interval ?? "?")} vs ${String(e.chart_interval ?? "?")})`
+                        : ""}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 font-medium text-[var(--color-text)]">{title}</p>
                 <p className="mt-0.5 text-[var(--color-text-muted)]">{detail}</p>
                 <div className="mt-1 truncate text-[10px] text-[var(--color-text-muted)]/80">
                   {[
                     aid ? `alert ${aid}` : null,
+                    e.request_id ? `req ${e.request_id}` : null,
                     e.executor_id ? `executor ${e.executor_id}` : null,
                     e.trade_id ? `trade ${e.trade_id}` : null,
                     e.event ? `code ${e.event}` : null,
@@ -377,6 +612,14 @@ export function WebhookActivity({
                     .filter(Boolean)
                     .join(" · ")}
                 </div>
+                {canRetry && e.request_id && (
+                  <ManualRetryButton
+                    strategyId={strategyId}
+                    requestId={e.request_id}
+                    disabled={retryMutation.isPending}
+                    onRetry={(requestId) => retryMutation.mutate(requestId)}
+                  />
+                )}
                 <EventPayload event={e} />
               </li>
             );
