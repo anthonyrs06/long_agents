@@ -277,7 +277,14 @@ class DefaultHummingbotExecutionAdapter:
         for ex in items:
             if not isinstance(ex, dict):
                 continue
-            if _controller_id(ex) != controller_id:
+            got = _controller_id(ex)
+            if got != controller_id:
+                log.warning(
+                    "list_executors controller mismatch requested=%s got=%s eid=%s",
+                    controller_id,
+                    got,
+                    str(ex.get("executor_id") or ex.get("id") or "")[:12],
+                )
                 continue
             norm = normalize_executor(ex)
             if norm is not None:
@@ -290,7 +297,13 @@ class DefaultHummingbotExecutionAdapter:
         client = await self._get_client(server)
 
         async def _fetch() -> dict[str, Any] | None:
-            return await get_executor_detail_api(client, executor_id)
+            try:
+                return await client.executors.get_executor(executor_id=executor_id)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "404" in msg or "not found" in msg:
+                    return None
+                raise
 
         try:
             raw = await self._with_timeout(_fetch())
@@ -314,13 +327,30 @@ class DefaultHummingbotExecutionAdapter:
             return CreateResult(status=status, error=str(exc)[:500])
 
         async def _create() -> Any:
+            cid = str(config.get("controller_id") or "")
             try:
-                return await client.executors.create_executor(
-                    executor_config=config,
-                    account_name=account_name,
-                )
+                kwargs: dict[str, Any] = {
+                    "executor_config": config,
+                    "account_name": account_name,
+                }
+                if cid:
+                    kwargs["controller_id"] = cid
+                return await client.executors.create_executor(**kwargs)
             except TypeError:
-                return await create_executor_api(client, config, account_name=account_name)
+                if cid:
+                    log.warning(
+                        "create_executor client rejected controller_id kwarg; embedding only cid=%s",
+                        cid[:40],
+                    )
+                try:
+                    return await client.executors.create_executor(
+                        executor_config=config,
+                        account_name=account_name,
+                    )
+                except TypeError:
+                    return await create_executor_api(
+                        client, config, account_name=account_name
+                    )
 
         try:
             result = await self._with_timeout(_create())
@@ -359,6 +389,21 @@ class DefaultHummingbotExecutionAdapter:
                 status="ambiguous",
                 error="create response missing executor_id",
                 raw=result if isinstance(result, dict) else None,
+            )
+        expected_cid = str(config.get("controller_id") or "")
+        returned_cid = ""
+        if isinstance(result, dict):
+            returned_cid = str(
+                result.get("controller_id")
+                or (result.get("config") or {}).get("controller_id")
+                or ""
+            )
+        if expected_cid and returned_cid and returned_cid != expected_cid:
+            log.warning(
+                "create_executor controller mismatch expected=%s returned=%s eid=%s",
+                expected_cid,
+                returned_cid,
+                eid[:12],
             )
         return CreateResult(
             status="ok",

@@ -251,6 +251,38 @@ def test_stop_executor_ok_and_permanent():
     assert bad.raw and bad.raw.get("already_stopped") is True
 
 
+def test_create_passes_top_level_controller_id():
+    captured: dict[str, Any] = {}
+
+    async def ok_create(*_a, **kwargs):
+        captured.update(kwargs)
+        return {"executor_id": "ex-cid", "status": "running"}
+
+    client = AsyncMock()
+    client.executors.create_executor = ok_create
+
+    async def get_client(_server: str):
+        return client
+
+    adapter = build_adapter(get_client_fn=get_client)
+    result = asyncio.run(
+        adapter.create_executor(
+            "local",
+            "master_account",
+            {
+                "trading_pair": "BTC-USD",
+                "controller_id": "tv_webhook_s1",
+                "side": 1,
+            },
+        )
+    )
+    assert result.status == "ok"
+    assert captured.get("controller_id") == "tv_webhook_s1"
+    cfg = captured.get("executor_config") or {}
+    assert cfg.get("controller_id") == "tv_webhook_s1"
+    assert captured.get("account_name") == "master_account"
+
+
 def test_build_adapter_returns_protocol_instance():
     adapter = build_adapter(get_client_fn=AsyncMock())
     assert isinstance(adapter, HummingbotExecutionAdapter)

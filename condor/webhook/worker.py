@@ -43,11 +43,11 @@ def _strategy_from_snapshot(snap: dict[str, Any]) -> WebhookStrategy:
         policy = OppositeSignalPolicy(policy_raw)
     except Exception:
         policy = OppositeSignalPolicy.CLOSE_AND_FLIP
-    flip_raw = snap.get("flip_mode") or "hl_native"
+    flip_raw = snap.get("flip_mode") or "sequential"
     try:
         flip_mode = FlipMode(flip_raw)
     except Exception:
-        flip_mode = FlipMode.HL_NATIVE
+        flip_mode = FlipMode.SEQUENTIAL
     return WebhookStrategy(
         strategy_id=str(snap["strategy_id"]),
         name=str(snap.get("name") or snap["strategy_id"]),

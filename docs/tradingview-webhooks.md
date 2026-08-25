@@ -135,12 +135,12 @@ After canary + a **7-day** stability window (see [deploy/webhook-rollout.md](../
 | `block` | Reject / keep existing trade (legacy HTTP 409; durable path records rejected) |
 | `ignore` | No position change |
 
-**Flip mode** (`flip_mode`, default `hl_native`) — Hyperliquid is **one-way** (one net per pair):
+**Flip mode** (`flip_mode`, default `sequential`) — Hyperliquid is **one-way** (one net per pair):
 
 | Mode | Behavior |
 |---|---|
-| `hl_native` (default) | Stop opposite manager only (`keep_position=true`); new OPEN is the flatten/reverse. Faster; a failed create leaves unmanaged HL exposure. |
-| `sequential` | Stop opposite with reduce-only close (`keep_position=false`), wait until **HL net is flat**, then OPEN the new side. Fail closed on position-fetch error / timeout. |
+| `sequential` (default) | Stop opposite with reduce-only close (`keep_position=false`), wait until **HL net is flat**, then OPEN the new side. Fail closed on position-fetch error / timeout. If create fails you are flat. |
+| `hl_native` | Stop opposite manager only (`keep_position=true`); new OPEN is the flatten/reverse. Faster; a failed create leaves unmanaged HL exposure. |
 
 Do **not** stop-close and OPEN at the same time — that double-fires the one-way slot.
 
@@ -176,7 +176,7 @@ trailing_stop:
   activation_price: 0.1    # arm after ~10% margin ROI
   trailing_delta: 0.025    # trail by ~2.5% margin ROI
 on_opposite_signal: close_and_flip
-flip_mode: hl_native       # default; sequential = wait HL flat first
+flip_mode: sequential      # default; hl_native = OPEN is the reverse (no wait-flat)
 chart_interval: "15"       # TV {{interval}} token: 1, 3, 5, 15, 60, D, …
 max_open_positions: 1      # 1 = no same-side pyramid; 2+ = allow adds
 cooldown_sec: 900          # default = one bar; also gates flips

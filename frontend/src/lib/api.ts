@@ -709,7 +709,7 @@ export interface WebhookStrategyInfo {
   controller_id: string;
   time_limit_sec: number | null;
   on_opposite_signal: "close_and_flip" | "block" | "ignore";
-  /** hl_native (default) = OPEN is reverse; sequential = wait HL flat. */
+  /** sequential (default) = wait HL flat; hl_native = OPEN is reverse. */
   flip_mode?: "sequential" | "hl_native";
   max_open_positions: number;
   cooldown_sec: number;

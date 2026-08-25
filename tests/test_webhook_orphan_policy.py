@@ -201,3 +201,69 @@ def test_reconciler_skips_orphan_stop_on_position_fetch_error(repo: WebhookRepos
     )
     asyncio.run(reconciler.startup_reconcile())
     assert adapter.stop_executor.await_count == 0
+
+
+def test_reconciler_orphans_binding_ids_missing_from_controller_list(
+    repo: WebhookRepository, tmp_path: Path
+):
+    """Ghosts tagged controller=main still get planned when bindings + get-by-id say RUNNING."""
+    from condor.webhook.ledger import TradeLedger
+
+    repo.bind_executor(
+        request_id="r-old",
+        strategy_id="s1",
+        executor_id="old-long",
+        trade_id="t-old",
+        side=1,
+    )
+    repo.bind_executor(
+        request_id="r-new",
+        strategy_id="s1",
+        executor_id="new-short",
+        trade_id="t-new",
+        side=2,
+    )
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(return_value=[])
+    adapter.get_executor = AsyncMock(
+        side_effect=lambda _server, eid: NormalizedExecutor(
+            executor_id=eid,
+            controller_id="main",
+            status="running",
+            trading_pair="BTC-USD",
+            side=1 if eid == "old-long" else 2,
+            amount=0.01,
+            created_at=1.0 if eid == "old-long" else 2.0,
+        )
+    )
+    adapter.stop_executor = AsyncMock(return_value=StopResult(status="ok"))
+
+    async def fetch_positions(_server: str):
+        return []
+
+    ledger = TradeLedger(tmp_path / "trades")
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(
+            execution_mode="live", full_reconcile_sec=0.01, reconcile_poll_sec=0.01
+        ),
+        list_strategies=lambda: [
+            {
+                "strategy_id": "s1",
+                "server": "local",
+                "controller_id": "tv_webhook_s1",
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "max_open_positions": 1,
+                "enabled": True,
+            }
+        ],
+        fetch_positions=fetch_positions,
+        ledger=ledger,
+        orphan_stop_enabled=True,
+    )
+    asyncio.run(reconciler.startup_reconcile())
+    stopped = [c.args[1] for c in adapter.stop_executor.await_args_list]
+    assert "old-long" in stopped
+    assert adapter.stop_executor.await_count >= 1

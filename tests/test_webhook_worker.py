@@ -267,6 +267,44 @@ def test_fail_closed_when_list_executors_fails(repo: WebhookRepository):
     assert adapter.creates == []
 
 
+def test_worker_get_executor_error_does_not_vanish_binding(
+    repo: WebhookRepository,
+):
+    adapter = FakeAdapter()
+
+    async def boom(_server: str, _eid: str):
+        raise RuntimeError("detail timeout")
+
+    adapter.get_executor = boom  # type: ignore
+    repo.bind_executor(
+        request_id="r-mem",
+        strategy_id="s1",
+        executor_id="mem-1",
+        trade_id="t-mem",
+        side=1,
+    )
+    worker = WebhookWorker(
+        repo=repo,
+        adapter=adapter,
+        reconciler=FakeReconciler(allowed=True),
+        settings=WebhookSettings(execution_mode="live", lease_ttl_sec=30),
+        get_mid=AsyncMock(return_value=50000.0),
+    )
+    accepted = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:detailfail",
+        strategy_snapshot=_strategy_dict(),
+        payload={"action": "sell", "symbol": "BTCUSD", "alert_id": "detailfail"},
+        now=time.time(),
+    )
+    asyncio.run(worker.process_once())
+    row = repo.get_alert(accepted.request_id)
+    assert row["state"] == "retry_wait"
+    binding = repo.get_binding_by_executor("mem-1")
+    assert int(binding["exit_recorded"]) == 0
+    assert adapter.creates == []
+
+
 def test_heartbeat_updated(repo: WebhookRepository):
     settings = WebhookSettings(execution_mode="live", lease_ttl_sec=30)
     worker = WebhookWorker(
@@ -406,6 +444,70 @@ def test_worker_cooldown_zero_allows_immediate_flip(repo: WebhookRepository, tmp
     asyncio.run(worker.process_once())
     assert adapter.stops[0] == "old-long"
     assert len(adapter.creates) == 1
+
+
+def test_worker_default_flip_does_not_open_while_hl_not_flat(
+    repo: WebhookRepository, tmp_path: Path
+):
+    """Policy A default: no flip_mode in snapshot — stop-close, never OPEN while net is long."""
+    from condor.webhook.adapter import NormalizedExecutor
+
+    adapter = FakeAdapter()
+    adapter.stops_with_keep: list[tuple[str, bool]] = []
+
+    async def stop_executor(self, server: str, executor_id: str, keep_position: bool = False):
+        adapter.stops_with_keep.append((executor_id, keep_position))
+        adapter.stops.append(executor_id)
+        if adapter.clear_list_after_stop:
+            adapter.list_result = [
+                ex for ex in adapter.list_result if getattr(ex, "executor_id", None) != executor_id
+            ]
+        return StopResult(status="ok")
+
+    adapter.stop_executor = stop_executor.__get__(adapter, FakeAdapter)
+    adapter.list_result = [
+        NormalizedExecutor(
+            executor_id="old-long",
+            controller_id="tv_webhook_s1",
+            status="running",
+            trading_pair="BTC-USD",
+            side=1,
+            amount=0.01,
+            created_at=1.0,
+        )
+    ]
+    still_long = [
+        {
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "amount": 0.01,
+            "side": "LONG",
+        }
+    ]
+    worker = WebhookWorker(
+        repo=repo,
+        adapter=adapter,
+        reconciler=FakeReconciler(allowed=True),
+        settings=WebhookSettings(execution_mode="live", lease_ttl_sec=30, max_retries=2),
+        get_mid=AsyncMock(return_value=50000.0),
+        trades_root=tmp_path,
+        fetch_positions=AsyncMock(return_value=still_long),
+        flip_timeout_sec=0.2,
+        flip_poll_sec=0.05,
+    )
+    accepted = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:default-seq",
+        strategy_snapshot=_strategy_dict(),
+        payload={"action": "sell", "symbol": "BTCUSD", "alert_id": "default-seq"},
+        now=time.time(),
+    )
+    asyncio.run(worker.process_once())
+    assert adapter.stops_with_keep[0] == ("old-long", False)
+    assert adapter.creates == []
+    row = repo.get_alert(accepted.request_id)
+    assert row["state"] == "retry_wait"
+    assert "hl_not_flat" in str(row.get("terminal_error") or "")
 
 
 def test_worker_sequential_flip_waits_for_hl_flat_before_create(

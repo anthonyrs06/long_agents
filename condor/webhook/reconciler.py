@@ -46,6 +46,29 @@ class ExecutorReconciler:
         self._last_poll_at = 0.0
         self._last_full_at = 0.0
 
+    async def _probe_binding(
+        self, server: str, executor_id: str
+    ) -> tuple[str, NormalizedExecutor | None]:
+        """Classify a binding missing from a controller-filtered list.
+
+        Returns ``alive`` / ``terminated`` / ``gone`` / ``error``.
+        """
+        try:
+            detail = await self.adapter.get_executor(server, executor_id)
+        except Exception as exc:
+            log.warning(
+                "binding probe failed server=%s eid=%s: %s",
+                server,
+                executor_id[:12],
+                str(exc)[:200],
+            )
+            return "error", None
+        if detail is None:
+            return "gone", None
+        if str(detail.status or "").lower() in _TERMINATED:
+            return "terminated", detail
+        return "alive", detail
+
     @property
     def consumption_allowed(self) -> bool:
         """True only after a successful startup reconcile (and runtime flag)."""
@@ -53,9 +76,17 @@ class ExecutorReconciler:
             return False
         return self.repo.get_runtime("reconcile_complete") == "1"
 
+    def _mark_startup_failed(self) -> None:
+        self._reconcile_complete = False
+        self.repo.set_runtime("reconcile_complete", "0")
+
     async def startup_reconcile(self) -> None:
         """Authoritative full reconcile; set reconcile_complete on success only."""
-        await self._full_reconcile(raise_on_fetch_error=True)
+        try:
+            await self._full_reconcile(raise_on_fetch_error=True)
+        except Exception:
+            self._mark_startup_failed()
+            raise
         self.repo.set_runtime("reconcile_complete", "1")
         self._reconcile_complete = True
         now = time.monotonic()
@@ -65,6 +96,16 @@ class ExecutorReconciler:
 
     async def tick(self) -> None:
         """Periodic poll (~4s) with slower full reconcile (~60s)."""
+        if not self.consumption_allowed:
+            try:
+                await self.startup_reconcile()
+            except Exception:
+                log.warning(
+                    "webhook startup reconcile retry failed — consumption still gated",
+                    exc_info=True,
+                )
+            return
+
         now = time.monotonic()
         poll_sec = float(self.settings.reconcile_poll_sec)
         full_sec = float(self.settings.full_reconcile_sec)
@@ -178,6 +219,26 @@ class ExecutorReconciler:
             for ex in executors
             if str(ex.status or "").lower() not in _TERMINATED
         ]
+        listed_ids = {str(ex.executor_id) for ex in executors}
+        strategy_id = str(strategy.get("strategy_id") or "")
+        extra_bindings = (
+            self.repo.list_open_bindings(strategy_id=strategy_id) if strategy_id else []
+        )
+        for b in extra_bindings:
+            eid = str(b.get("executor_id") or "")
+            if not eid or eid in listed_ids:
+                continue
+            state, detail = await self._probe_binding(server, eid)
+            if state != "alive" or detail is None:
+                continue
+            listed_ids.add(eid)
+            active.append(
+                {
+                    "executor_id": detail.executor_id,
+                    "side": detail.side,
+                    "created_at": detail.created_at,
+                }
+            )
         max_open = int(strategy.get("max_open_positions") or 1)
         plan = plan_orphan_stops(
             active, hl_net_amount=net, max_open_positions=max_open
@@ -274,11 +335,25 @@ class ExecutorReconciler:
                 eid = str(b["executor_id"])
                 ex = by_id.get(eid)
                 if ex is None:
-                    self.repo.record_exit(
-                        executor_id=eid,
-                        close_type="vanished",
-                        pnl=None,
-                    )
+                    state, detail = await self._probe_binding(server, eid)
+                    if state == "error":
+                        continue
+                    if state == "gone":
+                        self.repo.record_exit(
+                            executor_id=eid,
+                            close_type="vanished",
+                            pnl=None,
+                        )
+                        continue
+                    if state == "terminated" and detail is not None:
+                        self.repo.record_exit(
+                            executor_id=eid,
+                            close_type=detail.close_type,
+                            pnl=detail.pnl,
+                        )
+                        continue
+                    ex = detail
+                if ex is None:
                     continue
                 if ex.status in _TERMINATED:
                     self.repo.record_exit(
@@ -320,13 +395,31 @@ class ExecutorReconciler:
                     side=int(ex.side) if ex.side is not None else 0,
                 )
 
+        server = str(strategy.get("server") or "")
         for b in self.repo.list_open_bindings(strategy_id=strategy_id):
             eid = str(b["executor_id"])
-            if eid not in open_ids:
-                seen = {e.executor_id for e in executors}
-                if eid not in seen:
-                    self.repo.record_exit(
-                        executor_id=eid,
-                        close_type="vanished",
-                        pnl=None,
-                    )
+            if eid in open_ids:
+                continue
+            seen = {e.executor_id for e in executors}
+            if eid in seen:
+                continue
+            if not server:
+                continue
+            state, detail = await self._probe_binding(server, eid)
+            if state == "error":
+                continue
+            if state == "alive" and detail is not None:
+                open_ids.add(eid)
+                continue
+            if state == "terminated" and detail is not None:
+                self.repo.record_exit(
+                    executor_id=eid,
+                    close_type=detail.close_type,
+                    pnl=detail.pnl,
+                )
+                continue
+            self.repo.record_exit(
+                executor_id=eid,
+                close_type="vanished",
+                pnl=None,
+            )

@@ -116,7 +116,7 @@ class StrategyCreateBody(BaseModel):
     trailing_stop: TrailingStopBody
     time_limit_sec: Optional[int] = None
     on_opposite_signal: OppositeSignalPolicy = OppositeSignalPolicy.CLOSE_AND_FLIP
-    flip_mode: str = "hl_native"
+    flip_mode: str = "sequential"
     max_open_positions: int = 1
     cooldown_sec: int = 300
     chart_interval: str = ""

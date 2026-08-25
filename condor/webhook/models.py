@@ -18,8 +18,8 @@ class OppositeSignalPolicy(str, Enum):
 class FlipMode(str, Enum):
     """How close_and_flip interacts with Hyperliquid one-way netting.
 
-    hl_native: stop manager with keep_position=True; new OPEN is the flatten/reverse — default.
-    sequential: stop-close (reduce-only), wait until HL flat, then OPEN.
+    sequential: stop-close (reduce-only), wait until HL flat, then OPEN — default.
+    hl_native: stop manager with keep_position=True; new OPEN is the flatten/reverse.
     """
 
     HL_NATIVE = "hl_native"
@@ -73,7 +73,7 @@ class WebhookStrategy:
     controller_id: str = ""
     time_limit_sec: int | None = None
     on_opposite_signal: OppositeSignalPolicy = OppositeSignalPolicy.CLOSE_AND_FLIP
-    flip_mode: FlipMode = FlipMode.HL_NATIVE
+    flip_mode: FlipMode = FlipMode.SEQUENTIAL
     max_open_positions: int = 1
     cooldown_sec: int = 300
     chart_interval: str = ""

@@ -115,6 +115,7 @@ def test_startup_reconcile_rebuilds_bindings_and_gates_consumption(repo: Webhook
 
 
 def test_startup_failure_keeps_consumption_disabled(repo: WebhookRepository):
+    repo.set_runtime("reconcile_complete", "1")
     adapter = AsyncMock()
     adapter.list_executors = AsyncMock(side_effect=RuntimeError("hb down"))
 
@@ -128,6 +129,27 @@ def test_startup_failure_keeps_consumption_disabled(repo: WebhookRepository):
         asyncio.run(reconciler.startup_reconcile())
     assert reconciler.consumption_allowed is False
     assert repo.get_runtime("reconcile_complete") != "1"
+
+
+def test_tick_retries_startup_after_failure(repo: WebhookRepository):
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(side_effect=RuntimeError("hb down"))
+    adapter.get_executor = AsyncMock(return_value=None)
+
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(reconcile_poll_sec=0.0, full_reconcile_sec=0.0),
+        list_strategies=_strategies,
+    )
+    with pytest.raises(RuntimeError):
+        asyncio.run(reconciler.startup_reconcile())
+    assert reconciler.consumption_allowed is False
+
+    adapter.list_executors = AsyncMock(return_value=[])
+    asyncio.run(reconciler.tick())
+    assert reconciler.consumption_allowed is True
+    assert repo.get_runtime("reconcile_complete") == "1"
 
 
 def test_failed_fetch_never_marks_vanished(repo: WebhookRepository):
@@ -229,6 +251,82 @@ def test_tick_full_reconcile_interval(repo: WebhookRepository, monkeypatch: pyte
     clock["t"] = 165.0
     asyncio.run(reconciler.tick())
     assert adapter.list_executors.await_count > poll_calls
+
+
+def test_poll_does_not_vanish_when_get_by_id_still_running(repo: WebhookRepository):
+    repo.bind_executor(
+        request_id="r1",
+        strategy_id="s1",
+        executor_id="ex-main",
+        trade_id="t1",
+        side=1,
+    )
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(return_value=[])
+    adapter.get_executor = AsyncMock(
+        return_value=_nex("ex-main", controller_id="main", status="running")
+    )
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(reconcile_poll_sec=0.0, full_reconcile_sec=999),
+        list_strategies=_strategies,
+    )
+    reconciler._reconcile_complete = True  # noqa: SLF001
+    repo.set_runtime("reconcile_complete", "1")
+    asyncio.run(reconciler.tick())
+    binding = repo.get_binding_by_executor("ex-main")
+    assert int(binding["exit_recorded"]) == 0
+    adapter.get_executor.assert_awaited()
+
+
+def test_poll_does_not_vanish_when_get_by_id_errors(repo: WebhookRepository):
+    repo.bind_executor(
+        request_id="r1",
+        strategy_id="s1",
+        executor_id="ex-alive",
+        trade_id="t1",
+        side=1,
+    )
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(return_value=[])
+    adapter.get_executor = AsyncMock(side_effect=RuntimeError("hb blip"))
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(reconcile_poll_sec=0.0, full_reconcile_sec=999),
+        list_strategies=_strategies,
+    )
+    reconciler._reconcile_complete = True  # noqa: SLF001
+    repo.set_runtime("reconcile_complete", "1")
+    asyncio.run(reconciler.tick())
+    binding = repo.get_binding_by_executor("ex-alive")
+    assert int(binding["exit_recorded"]) == 0
+
+
+def test_poll_vanishes_only_when_get_by_id_confirms_gone(repo: WebhookRepository):
+    repo.bind_executor(
+        request_id="r1",
+        strategy_id="s1",
+        executor_id="ex-gone",
+        trade_id="t1",
+        side=1,
+    )
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(return_value=[])
+    adapter.get_executor = AsyncMock(return_value=None)
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=WebhookSettings(reconcile_poll_sec=0.0, full_reconcile_sec=999),
+        list_strategies=_strategies,
+    )
+    reconciler._reconcile_complete = True  # noqa: SLF001
+    repo.set_runtime("reconcile_complete", "1")
+    asyncio.run(reconciler.tick())
+    binding = repo.get_binding_by_executor("ex-gone")
+    assert int(binding["exit_recorded"]) == 1
+    assert binding["close_type"] == "vanished"
 
 
 def test_consumption_allowed_reads_runtime_flag(repo: WebhookRepository):

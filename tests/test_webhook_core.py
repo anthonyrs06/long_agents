@@ -513,7 +513,7 @@ def test_legacy_buy_string_side_triggers_close_and_flip(tmp_path):
     assert any(e.get("event") == "flip_close" for e in events)
 
 
-def test_flip_mode_defaults_to_hl_native():
+def test_flip_mode_defaults_to_sequential():
     from condor.webhook.models import FlipMode, TrailingStop, WebhookStrategy, strategy_from_dict
 
     s = WebhookStrategy(
@@ -528,7 +528,7 @@ def test_flip_mode_defaults_to_hl_native():
         stop_loss=0.4,
         trailing_stop=TrailingStop(activation_price=0.1, trailing_delta=0.025),
     )
-    assert s.flip_mode == FlipMode.HL_NATIVE
+    assert s.flip_mode == FlipMode.SEQUENTIAL
 
     loaded = strategy_from_dict(
         {
@@ -544,8 +544,8 @@ def test_flip_mode_defaults_to_hl_native():
             "trailing_stop": {"activation_price": 0.1, "trailing_delta": 0.025},
         }
     )
-    assert loaded.flip_mode == FlipMode.HL_NATIVE
-    assert loaded.to_public_dict()["flip_mode"] == "hl_native"
+    assert loaded.flip_mode == FlipMode.SEQUENTIAL
+    assert loaded.to_public_dict()["flip_mode"] == "sequential"
 
 
 def test_legacy_sequential_flip_blocks_create_while_hl_still_open(tmp_path):

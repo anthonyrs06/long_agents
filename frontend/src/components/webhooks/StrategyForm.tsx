@@ -54,7 +54,7 @@ export function emptyForm(server: string): StrategyFormState {
     trailing_delta_pct: 2.5,
     time_limit_sec: 0,
     on_opposite_signal: "close_and_flip",
-    flip_mode: "hl_native",
+    flip_mode: "sequential",
     max_open_positions: 1,
     cooldown_sec: 900,
     chart_interval: "15",
@@ -94,7 +94,7 @@ export function formFromStrategy(s: WebhookStrategyInfo): StrategyFormState {
     trailing_delta_pct: s.trailing_stop.trailing_delta * 100,
     time_limit_sec: s.time_limit_sec ?? 0,
     on_opposite_signal: s.on_opposite_signal,
-    flip_mode: s.flip_mode === "sequential" ? "sequential" : "hl_native",
+    flip_mode: s.flip_mode === "hl_native" ? "hl_native" : "sequential",
     max_open_positions: s.max_open_positions,
     cooldown_sec: Number.isFinite(s.cooldown_sec) ? s.cooldown_sec : 0,
     chart_interval: s.chart_interval || "15",
@@ -402,8 +402,8 @@ export function StrategyForm({
               onChange={(e) => set("flip_mode", e.target.value as FlipMode)}
               disabled={form.on_opposite_signal !== "close_and_flip"}
             >
-              <option value="hl_native">HL-native (OPEN is reverse) — default</option>
-              <option value="sequential">Sequential (wait HL flat)</option>
+              <option value="sequential">Sequential (wait HL flat) — default</option>
+              <option value="hl_native">HL-native (OPEN is reverse)</option>
             </select>
           </Field>
         </div>
