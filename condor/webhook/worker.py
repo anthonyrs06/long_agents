@@ -192,6 +192,21 @@ class WebhookWorker:
         payload = alert.get("payload") or {}
         mode = self.settings.effective_mode_for_strategy(None)
 
+        # Stale alert TTL: reject expired alerts before circuit-wait or execution
+        # so queued alerts from downtime never fire hours/weeks later.
+        stale_reason = self._stale_alert_reason(
+            payload, received_at=alert.get("received_at")
+        )
+        if stale_reason:
+            log.warning(
+                "rejecting stale alert request_id=%s strategy=%s reason=%s",
+                request_id,
+                strategy.strategy_id,
+                stale_reason,
+            )
+            self.repo.mark_rejected(request_id, error=f"stale_alert:{stale_reason}")
+            return
+
         # Circuit breaker
         if self._circuit_open(strategy.strategy_id):
             self.repo.mark_retry_wait(
@@ -212,11 +227,6 @@ class WebhookWorker:
                 request_id,
                 error=f"symbol_mismatch:{parsed.symbol}!={strategy.trading_pair}",
             )
-            return
-
-        # Stale alert age (optional tv timestamp fields)
-        if self._is_stale_alert(payload):
-            self.repo.mark_rejected(request_id, error="stale_alert")
             return
 
         # Fail-closed open executor lookup (HB Active ∪ Condor bindings)
@@ -578,18 +588,65 @@ class WebhookWorker:
             poll_sec=poll_sec if poll_sec is not None else self.flip_poll_sec,
         )
 
-    def _is_stale_alert(self, payload: dict[str, Any]) -> bool:
-        # TradingView {{timenow}} often used as alert_id; optional explicit timestamp
-        ts_raw = payload.get("timestamp") or payload.get("time")
-        if ts_raw is None:
-            return False
-        try:
-            ts = float(ts_raw)
-            if ts > 1e12:
-                ts = ts / 1000.0
-            return (time.time() - ts) > self.settings.stale_alert_age_sec
-        except (TypeError, ValueError):
-            return False
+    @staticmethod
+    def _parse_alert_timestamp(raw: Any, *, iso_only: bool = False) -> float | None:
+        if raw is None:
+            return None
+        if not iso_only:
+            try:
+                ts = float(raw)
+                if ts > 1e12:
+                    ts = ts / 1000.0
+                return ts if ts >= 1e9 else None
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw, str):
+            text = raw.strip()
+            if "T" not in text:
+                return None
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if dt.tzinfo is None:
+                return None
+            ts = dt.timestamp()
+            return ts if ts >= 1e9 else None
+        return None
+
+    def _stale_alert_reason(
+        self,
+        payload: dict[str, Any],
+        *,
+        received_at: Any = None,
+        now: float | None = None,
+    ) -> str | None:
+        max_age = int(self.settings.stale_alert_age_sec)
+        if max_age <= 0:
+            return None
+        now_f = float(now if now is not None else time.time())
+
+        recv_ts = self._parse_alert_timestamp(received_at)
+        if recv_ts is not None and (now_f - recv_ts) > max_age:
+            return f"queue_age={int(now_f - recv_ts)}s>{max_age}s"
+
+        ts_raw = payload.get("timestamp") if payload.get("timestamp") is not None else payload.get("time")
+        payload_ts = self._parse_alert_timestamp(ts_raw)
+        if payload_ts is not None and (now_f - payload_ts) > max_age:
+            return f"payload_age={int(now_f - payload_ts)}s>{max_age}s"
+
+        alert_id_ts = self._parse_alert_timestamp(payload.get("alert_id"), iso_only=True)
+        if alert_id_ts is not None and (now_f - alert_id_ts) > max_age:
+            return f"alert_id_age={int(now_f - alert_id_ts)}s>{max_age}s"
+
+        return None
+
+    def _is_stale_alert(
+        self, payload: dict[str, Any], *, received_at: Any = None
+    ) -> bool:
+        return self._stale_alert_reason(payload, received_at=received_at) is not None
 
     async def _notify(self, kind: str, payload: dict[str, Any]) -> None:
         if not self.notify:

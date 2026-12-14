@@ -45,6 +45,8 @@ class ExecutorReconciler:
         self._reconcile_complete = False
         self._last_poll_at = 0.0
         self._last_full_at = 0.0
+        # Consecutive hl_flat sightings per (server, connector, pair): (count, first_mono)
+        self._hl_flat_streaks: dict[tuple[str, str, str], tuple[int, float]] = {}
 
     async def _probe_binding(
         self, server: str, executor_id: str
@@ -188,9 +190,11 @@ class ExecutorReconciler:
         if not connector or not pair:
             return
 
+        streak_key = (server, connector, pair)
         try:
             positions = await self._fetch_positions(server)
         except Exception as exc:
+            self._hl_flat_streaks.pop(streak_key, None)
             log.warning(
                 "orphan position fetch failed server=%s strategy=%s: %s",
                 server,
@@ -203,12 +207,17 @@ class ExecutorReconciler:
             positions, connector_name=connector, trading_pair=pair
         )
         if net is None:
+            self._hl_flat_streaks.pop(streak_key, None)
             log.warning(
                 "orphan net ambiguous server=%s pair=%s — skip",
                 server,
                 pair,
             )
             return
+
+        if abs(float(net)) >= 1e-8:
+            # Confirmed open position on exchange resets any prior flat streak.
+            self._hl_flat_streaks.pop(streak_key, None)
 
         active = [
             {
@@ -244,7 +253,39 @@ class ExecutorReconciler:
             active, hl_net_amount=net, max_open_positions=max_open
         )
         if not plan:
+            if not active or abs(float(net)) >= 1e-8:
+                self._hl_flat_streaks.pop(streak_key, None)
             return
+
+        hl_flat_stops = [s for s in plan if s.reason == "hl_flat"]
+        other_stops = [s for s in plan if s.reason != "hl_flat"]
+        if hl_flat_stops:
+            now_mono = time.monotonic()
+            prev_count, first_seen = self._hl_flat_streaks.get(
+                streak_key, (0, now_mono)
+            )
+            count = prev_count + 1
+            self._hl_flat_streaks[streak_key] = (count, first_seen)
+            req_polls = max(1, int(self.settings.orphan_hl_flat_confirm_polls))
+            req_sec = max(0.0, float(self.settings.orphan_hl_flat_confirm_sec))
+            elapsed = now_mono - first_seen
+            if count < req_polls or elapsed < req_sec:
+                log.warning(
+                    "deferring hl_flat orphan stop strategy=%s pair=%s streak=%d/%d elapsed=%.1fs/%.1fs",
+                    strategy_id,
+                    pair,
+                    count,
+                    req_polls,
+                    elapsed,
+                    req_sec,
+                )
+                plan = other_stops
+                if not plan:
+                    return
+            else:
+                self._hl_flat_streaks.pop(streak_key, None)
+        else:
+            self._hl_flat_streaks.pop(streak_key, None)
 
         strategy_id = str(strategy.get("strategy_id") or "")
         for stop in plan:

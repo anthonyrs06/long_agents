@@ -21,6 +21,9 @@ def test_defaults_are_safe_for_local_mac():
     assert settings.request_body_max_bytes == 65536
     assert settings.activity_retention_days == 90
     assert settings.backup_interval_sec == 3600
+    assert settings.stale_alert_age_sec == 300
+    assert settings.orphan_hl_flat_confirm_polls == 3
+    assert settings.orphan_hl_flat_confirm_sec == pytest.approx(120.0)
 
 
 def test_execution_mode_from_env():
@@ -48,11 +51,17 @@ def test_numeric_overrides():
             "WEBHOOK_LEASE_TTL_SEC": "90",
             "WEBHOOK_STALE_PRICE_PCT": "0.02",
             "WEBHOOK_BACKUP_DEST": "/tmp/webhook-backups",
+            "WEBHOOK_ORPHAN_HL_FLAT_CONFIRM_POLLS": "5",
+            "WEBHOOK_ORPHAN_HL_FLAT_CONFIRM_SEC": "180.0",
+            "WEBHOOK_STALE_ALERT_AGE_SEC": "600",
         }
     )
     assert settings.lease_ttl_sec == 90
     assert settings.stale_price_pct == pytest.approx(0.02)
     assert settings.backup_dest == "/tmp/webhook-backups"
+    assert settings.orphan_hl_flat_confirm_polls == 5
+    assert settings.orphan_hl_flat_confirm_sec == pytest.approx(180.0)
+    assert settings.stale_alert_age_sec == 600
 
 
 def test_os_environ_used_when_not_passed(monkeypatch):

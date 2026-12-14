@@ -267,3 +267,173 @@ def test_reconciler_orphans_binding_ids_missing_from_controller_list(
     stopped = [c.args[1] for c in adapter.stop_executor.await_args_list]
     assert "old-long" in stopped
     assert adapter.stop_executor.await_count >= 1
+
+
+def _single_long_reconciler(
+    repo: WebhookRepository,
+    tmp_path: Path,
+    *,
+    fetch_positions,
+    confirm_polls: int = 3,
+    confirm_sec: float = 120.0,
+):
+    from condor.webhook.ledger import TradeLedger
+
+    adapter = AsyncMock()
+    adapter.list_executors = AsyncMock(
+        return_value=[
+            NormalizedExecutor(
+                executor_id="long-1",
+                controller_id="ctrl-a",
+                status="running",
+                trading_pair="BTC-USD",
+                side=1,
+                amount=0.00617,
+                created_at=1_792_080_011.0,
+            )
+        ]
+    )
+    adapter.stop_executor = AsyncMock(return_value=StopResult(status="ok"))
+    ledger = TradeLedger(tmp_path / "trades")
+    settings = WebhookSettings(
+        execution_mode="live",
+        full_reconcile_sec=60.0,
+        reconcile_poll_sec=4.0,
+        orphan_hl_flat_confirm_polls=confirm_polls,
+        orphan_hl_flat_confirm_sec=confirm_sec,
+    )
+    reconciler = ExecutorReconciler(
+        repo=repo,
+        adapter=adapter,
+        settings=settings,
+        list_strategies=lambda: [
+            {
+                "strategy_id": "1h_TT_hook",
+                "server": "local",
+                "controller_id": "ctrl-a",
+                "connector_name": "hyperliquid_perpetual",
+                "trading_pair": "BTC-USD",
+                "max_open_positions": 1,
+                "enabled": True,
+            }
+        ],
+        fetch_positions=fetch_positions,
+        ledger=ledger,
+        orphan_stop_enabled=True,
+    )
+    return reconciler, adapter, ledger
+
+
+def test_reconciler_ignores_transient_single_poll_hl_flat(
+    repo: WebhookRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression for CzEurApB/D6MXB8jh: one HTTP-200 [] blip must NOT detach a live LONG."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("condor.webhook.reconciler.time.monotonic", lambda: clock["t"])
+
+    reconciler, adapter, ledger = _single_long_reconciler(
+        repo,
+        tmp_path,
+        fetch_positions=AsyncMock(return_value=[]),
+        confirm_polls=3,
+        confirm_sec=120.0,
+    )
+    asyncio.run(reconciler.startup_reconcile())
+    assert adapter.stop_executor.await_count == 0
+
+    # Second flat poll 60s later — still under quorum (2 < 3 and 60s < 120s)
+    clock["t"] = 1060.0
+    asyncio.run(reconciler.tick())
+    assert adapter.stop_executor.await_count == 0
+    assert ledger.read_events("1h_TT_hook", limit=10) == []
+
+
+def test_reconciler_resets_hl_flat_streak_when_position_reappears_or_errors(
+    repo: WebhookRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("condor.webhook.reconciler.time.monotonic", lambda: clock["t"])
+
+    live_long = [
+        {
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "amount": 0.00617,
+            "side": "LONG",
+        }
+    ]
+    responses: list[Any] = [[], [], live_long, [], RuntimeError("hb blip"), []]
+
+    async def scripted_positions(_server: str):
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    reconciler, adapter, _ = _single_long_reconciler(
+        repo,
+        tmp_path,
+        fetch_positions=scripted_positions,
+        confirm_polls=3,
+        confirm_sec=120.0,
+    )
+    asyncio.run(reconciler.startup_reconcile())  # poll 1: []
+    for step in range(5):
+        clock["t"] += 60.0
+        asyncio.run(reconciler.tick())
+
+    # Streak was reset by live_long and by RuntimeError — never hit 3 consecutive flat polls.
+    assert adapter.stop_executor.await_count == 0
+
+
+def test_reconciler_stops_hl_flat_only_after_confirm_polls_and_window(
+    repo: WebhookRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("condor.webhook.reconciler.time.monotonic", lambda: clock["t"])
+
+    reconciler, adapter, ledger = _single_long_reconciler(
+        repo,
+        tmp_path,
+        fetch_positions=AsyncMock(return_value=[]),
+        confirm_polls=3,
+        confirm_sec=120.0,
+    )
+    asyncio.run(reconciler.startup_reconcile())  # t=1000, streak=1, elapsed=0
+    assert adapter.stop_executor.await_count == 0
+
+    clock["t"] = 1060.0
+    asyncio.run(reconciler.tick())  # t=1060, streak=2, elapsed=60
+    assert adapter.stop_executor.await_count == 0
+
+    clock["t"] = 1120.0
+    asyncio.run(reconciler.tick())  # t=1120, streak=3, elapsed=120 -> confirmed!
+    assert adapter.stop_executor.await_count == 1
+    adapter.stop_executor.assert_awaited_with("local", "long-1", keep_position=True)
+    events = ledger.read_events("1h_TT_hook", limit=10)
+    assert len(events) == 1
+    assert events[0]["reason"] == "hl_flat"
+
+
+def test_reconciler_stops_opposite_excess_immediately_without_flat_quorum(
+    repo: WebhookRepository, tmp_path: Path
+):
+    """When HL confirms a real SHORT position, an opposite LONG executor still stops immediately."""
+    short_pos = [
+        {
+            "connector_name": "hyperliquid_perpetual",
+            "trading_pair": "BTC-USD",
+            "amount": 0.00617,
+            "side": "SHORT",
+        }
+    ]
+    reconciler, adapter, _ = _single_long_reconciler(
+        repo,
+        tmp_path,
+        fetch_positions=AsyncMock(return_value=short_pos),
+        confirm_polls=3,
+        confirm_sec=120.0,
+    )
+    asyncio.run(reconciler.startup_reconcile())
+    assert adapter.stop_executor.await_count == 1
+    adapter.stop_executor.assert_awaited_with("local", "long-1", keep_position=False)

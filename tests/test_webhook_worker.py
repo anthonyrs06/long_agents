@@ -723,3 +723,114 @@ def test_worker_mixed_exposure_stops_opposite_keeps_same_side(
     row = repo.get_alert(accepted.request_id)
     assert row["state"] in {"executed", "rejected"}
     assert row["state"] != "dead_letter"
+
+
+def test_worker_rejects_stale_queued_alert_by_received_at(repo: WebhookRepository):
+    """Regression: queued alert from downtime (no payload timestamp) must NOT fire later."""
+    adapter = FakeAdapter()
+    settings = WebhookSettings(
+        execution_mode="live", lease_ttl_sec=30, stale_alert_age_sec=300
+    )
+    worker = WebhookWorker(
+        repo=repo,
+        adapter=adapter,
+        reconciler=FakeReconciler(allowed=True),
+        settings=settings,
+        get_mid=AsyncMock(return_value=50000.0),
+    )
+    accepted = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:stale-queued",
+        strategy_snapshot=_strategy_dict(),
+        payload={"action": "sell", "symbol": "BTCUSD", "alert_id": "old-queue-1"},
+        now=time.time() - 600,
+    )
+    asyncio.run(worker.process_once())
+    assert adapter.creates == []
+    assert adapter.stops == []
+    row = repo.get_alert(accepted.request_id)
+    assert row["state"] == "rejected"
+    assert "stale_alert" in str(row.get("terminal_error") or "")
+
+
+def test_worker_rejects_stale_alert_by_iso_alert_id(repo: WebhookRepository):
+    """Regression: TradingView {{timenow}} ISO alert_id older than TTL is rejected."""
+    adapter = FakeAdapter()
+    settings = WebhookSettings(
+        execution_mode="live", lease_ttl_sec=30, stale_alert_age_sec=300
+    )
+    worker = WebhookWorker(
+        repo=repo,
+        adapter=adapter,
+        reconciler=FakeReconciler(allowed=True),
+        settings=settings,
+        get_mid=AsyncMock(return_value=50000.0),
+    )
+    accepted = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:stale-iso",
+        strategy_snapshot=_strategy_dict(),
+        payload={
+            "action": "sell",
+            "symbol": "BTCUSD",
+            "alert_id": "2026-10-29T21:00:00Z",
+        },
+        now=time.time(),
+    )
+    asyncio.run(worker.process_once())
+    assert adapter.creates == []
+    row = repo.get_alert(accepted.request_id)
+    assert row["state"] == "rejected"
+    assert "stale_alert" in str(row.get("terminal_error") or "")
+
+
+def test_worker_accepts_fresh_iso_alert_id_and_disabled_ttl(repo: WebhookRepository):
+    from datetime import datetime, timezone
+
+    adapter = FakeAdapter()
+    fresh_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    worker = WebhookWorker(
+        repo=repo,
+        adapter=adapter,
+        reconciler=FakeReconciler(allowed=True),
+        settings=WebhookSettings(
+            execution_mode="live", lease_ttl_sec=30, stale_alert_age_sec=300
+        ),
+        get_mid=AsyncMock(return_value=50000.0),
+    )
+    accepted = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:fresh-iso",
+        strategy_snapshot=_strategy_dict(),
+        payload={"action": "buy", "symbol": "BTCUSD", "alert_id": fresh_iso},
+        now=time.time(),
+    )
+    asyncio.run(worker.process_once())
+    assert len(adapter.creates) == 1
+    assert repo.get_alert(accepted.request_id)["state"] == "executed"
+
+    # stale_alert_age_sec=0 disables staleness rejection
+    adapter2 = FakeAdapter()
+    worker2 = WebhookWorker(
+        repo=repo,
+        adapter=adapter2,
+        reconciler=FakeReconciler(allowed=True),
+        settings=WebhookSettings(
+            execution_mode="live", lease_ttl_sec=30, stale_alert_age_sec=0
+        ),
+        get_mid=AsyncMock(return_value=50000.0),
+    )
+    accepted2 = repo.accept_alert(
+        strategy_id="s1",
+        idempotency_key="s1:ttl-disabled",
+        strategy_snapshot=_strategy_dict(),
+        payload={
+            "action": "sell",
+            "symbol": "BTCUSD",
+            "alert_id": "2026-10-29T21:00:00Z",
+        },
+        now=time.time() - 7200,
+    )
+    asyncio.run(worker2.process_once())
+    assert len(adapter2.creates) == 1
+    assert repo.get_alert(accepted2.request_id)["state"] == "executed"

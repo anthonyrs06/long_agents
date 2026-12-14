@@ -36,6 +36,8 @@ class WebhookSettings:
     hummingbot_timeout_sec: float = 15.0
     reconcile_poll_sec: float = 4.0
     full_reconcile_sec: float = 60.0
+    orphan_hl_flat_confirm_polls: int = 3
+    orphan_hl_flat_confirm_sec: float = 120.0
 
     def effective_mode_for_strategy(self, strategy_mode: str | None) -> str:
         """Strategy cannot select a more permissive mode than the global ceiling."""
@@ -100,4 +102,6 @@ def load_webhook_settings(environ: Mapping[str, str] | None = None) -> WebhookSe
         hummingbot_timeout_sec=_env_float(env, "WEBHOOK_HUMMINGBOT_TIMEOUT_SEC", 15.0),
         reconcile_poll_sec=_env_float(env, "WEBHOOK_RECONCILE_POLL_SEC", 4.0),
         full_reconcile_sec=_env_float(env, "WEBHOOK_FULL_RECONCILE_SEC", 60.0),
+        orphan_hl_flat_confirm_polls=_env_int(env, "WEBHOOK_ORPHAN_HL_FLAT_CONFIRM_POLLS", 3),
+        orphan_hl_flat_confirm_sec=_env_float(env, "WEBHOOK_ORPHAN_HL_FLAT_CONFIRM_SEC", 120.0),
     )
