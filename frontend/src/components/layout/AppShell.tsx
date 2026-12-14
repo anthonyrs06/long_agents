@@ -18,7 +18,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { ConnectKeysOverlay } from "@/components/ConnectKeysOverlay";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ChatPanel } from "@/components/chat/ChatPanel";
-import { useCredentials } from "@/hooks/useCredentials";
+import { shouldShowKeysOverlay, useCredentials } from "@/hooks/useCredentials";
 import { usePrefetchData } from "@/hooks/usePrefetchData";
 import { useServer } from "@/hooks/useServer";
 import { useTheme } from "@/hooks/useTheme";
@@ -40,10 +40,15 @@ export function AppShell() {
   const { pathname } = useLocation();
   const { theme, toggleTheme } = useTheme();
   const [chatOpen, setChatOpen] = useState(false);
-  const { hasKeys, isLoading: keysLoading } = useCredentials();
+  const { hasKeys, isLoading: keysLoading, isError: keysError } = useCredentials();
 
-  const exemptRoutes = ["/routines", "/settings", "/webhooks"];
-  const showKeysOverlay = server && !keysLoading && !hasKeys && !exemptRoutes.some((r) => pathname.startsWith(r));
+  const showKeysOverlay = shouldShowKeysOverlay({
+    server,
+    isLoading: keysLoading,
+    isError: keysError,
+    hasKeys,
+    pathname,
+  });
 
   // Prefetch core data (executors, bots) and subscribe to WS channels early
   usePrefetchData();
