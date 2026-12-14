@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # which makes safe log sharing impossible. Suppressing to WARNING preserves
 # real HTTP errors while removing the token leak.
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
 
 def _dev_reload_enabled() -> bool:
@@ -579,6 +580,12 @@ async def send_to_all(self, message: str, parse_mode: str = "Markdown"):
 
 def main() -> None:
     """Run the bot."""
+    from condor.logging_setup import setup_file_logging
+
+    log_file = setup_file_logging()
+    if log_file is not None:
+        logger.info("Logging to %s", log_file)
+
     # Setup persistence to save user data, chat data, and bot data
     # This will save trading context, last used parameters, etc.
     persistence = get_persistence()
