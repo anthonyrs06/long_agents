@@ -43,7 +43,8 @@ Commands:
   up                Start Docker (if needed), Hummingbot API (:8000), and Condor (:7777)
   restart           Restart Hummingbot API and Condor in order, wait until webhook-ready
   rebuild           Rebuild frontend/dist, then restart the stack
-  status            Show health of Docker, Hummingbot API, Condor, webhooks, and Funnel
+  status            Show health and clickable browser links for Condor, webhooks, and HB API
+  open [webhooks]   Open Condor dashboard (or Webhooks page) in your default browser
   stop              Stop Condor (launchd) and Hummingbot API containers
   logs [condor|hb]  Tail Condor rotating log (default) or hummingbot-api container logs
   help              Show this help
@@ -169,8 +170,8 @@ cmd_status() {
     rc=1
   fi
 
+  local funnel_url=""
   if command -v tailscale >/dev/null 2>&1; then
-    local funnel_url
     funnel_url="$(tailscale funnel status 2>/dev/null | grep -oE 'https://[^[:space:]]+' | head -n 1 || true)"
     if [[ -n "$funnel_url" ]]; then
       echo "Public Ingress:  ${funnel_url}"
@@ -179,7 +180,29 @@ cmd_status() {
     fi
   fi
 
+  echo ""
+  echo "Links (Cmd+Click to open):"
+  echo "  Condor App:      http://127.0.0.1:${CONDOR_PORT}"
+  echo "  Webhooks UI:     http://127.0.0.1:${CONDOR_PORT}/webhooks"
+  if [[ -n "$funnel_url" ]]; then
+    echo "  Public App:      ${funnel_url}"
+    echo "  Public Webhooks: ${funnel_url}/webhooks"
+  fi
+  echo "  Hummingbot API:  http://127.0.0.1:${HB_PORT}/docs"
+
   return "$rc"
+}
+
+cmd_open() {
+  local page="${1:-}"
+  local url="http://127.0.0.1:${CONDOR_PORT}"
+  if [[ "$page" == "webhooks" ]]; then
+    url="${url}/webhooks"
+  elif [[ "$page" == "hb" || "$page" == "hummingbot" ]]; then
+    url="http://127.0.0.1:${HB_PORT}/docs"
+  fi
+  open "$url"
+  echo "Opened ${url}"
 }
 
 cmd_up() {
@@ -242,6 +265,7 @@ case "$CMD" in
   restart)     cmd_restart "$@" ;;
   rebuild)     cmd_rebuild "$@" ;;
   status)      cmd_status "$@" ;;
+  open)        cmd_open "$@" ;;
   stop|down)   cmd_stop "$@" ;;
   logs)        cmd_logs "$@" ;;
   help|-h|--help) usage ;;

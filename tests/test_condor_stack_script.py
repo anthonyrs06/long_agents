@@ -173,12 +173,24 @@ def test_status_reports_healthy_and_degraded(mock_env):
     assert ok.returncode == 0
     assert "UP" in ok.stdout
     assert "READY" in ok.stdout
+    assert "http://127.0.0.1:7777" in ok.stdout
+    assert "http://127.0.0.1:7777/webhooks" in ok.stdout
+    assert "https://demo.ts.net" in ok.stdout
+    assert "https://demo.ts.net/webhooks" in ok.stdout
 
     (tmp_path / "hb_down").write_text("1")
     (tmp_path / "condor_not_ready").write_text("1")
     bad = _run(["status"], env)
     assert bad.returncode != 0
     assert "DOWN" in bad.stdout
+
+
+def test_open_launches_dashboard_in_browser(mock_env):
+    env, call_log, _ = mock_env
+    res = _run(["open"], env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    calls = call_log.read_text().splitlines()
+    assert any(c == "open http://127.0.0.1:7777" for c in calls)
 
 
 def test_stop_stops_condor_then_hummingbot(mock_env):
