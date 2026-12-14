@@ -4,16 +4,50 @@ Manages servers, users, permissions, and settings in a single config.yml file.
 """
 
 import asyncio
+import copy
 import logging
+import os
+import shutil
+import threading
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import yaml
 from aiohttp import ClientTimeout
 
+from condor.fsutil import atomic_write_text
+
+try:  # POSIX only; elsewhere the cross-process lock is a no-op.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
 logger = logging.getLogger(__name__)
+
+_MISSING = object()
+
+
+def _merge_changes(base: dict, ours: dict, theirs: dict) -> None:
+    """Apply into ``ours``, in place, what ``theirs`` changed since ``base``.
+
+    Three-way merge for one ``config.yml`` written by more than one process.
+    """
+    for key in list(base.keys() | ours.keys() | theirs.keys()):
+        b = base.get(key, _MISSING)
+        o = ours.get(key, _MISSING)
+        t = theirs.get(key, _MISSING)
+        if t is b or t == b:
+            continue  # they did not touch it
+        if isinstance(o, dict) and isinstance(t, dict):
+            _merge_changes(b if isinstance(b, dict) else {}, o, t)
+        elif o is b or o == b:  # we did not touch it: take theirs
+            if t is _MISSING:
+                ours.pop(key, None)
+            else:
+                ours[key] = copy.deepcopy(t)
+        # else: both changed a leaf; ours wins.
 
 
 class UserRole(str, Enum):
@@ -38,6 +72,18 @@ PERMISSION_HIERARCHY = {
 }
 
 
+CONFIG_SECTIONS: Dict[str, Callable[["ConfigManager"], Any]] = {
+    "servers": lambda _self: {},
+    "default_server": lambda _self: None,
+    "admin_id": lambda self: self._get_admin_from_env(),
+    "users": lambda _self: {},
+    "server_access": lambda _self: {},
+    "chat_defaults": lambda _self: {},
+    "user_preferences": lambda _self: {},
+    "version": lambda self: self.VERSION,
+}
+
+
 class ConfigManager:
     """
     Unified configuration manager for Condor Bot.
@@ -53,7 +99,7 @@ class ConfigManager:
     def __init__(self, config_path: str = "config.yml"):
         self.config_path = Path(config_path)
         self.audit_log_path = Path("audit_log.yml")
-        self._data: dict = {}
+        self._store: dict = {}
         self._audit_log: list = []
         self._clients: Dict[str, Tuple[Any, float]] = (
             {}
@@ -61,8 +107,113 @@ class ConfigManager:
         self._client_ttl = 300  # 5 minutes
         self._client_verify_interval = 60  # seconds between liveness checks
         self._client_locks: Dict[str, asyncio.Lock] = {}  # per-server lock for get_client
-        self._load_config()
+        self._load_failed = False
+        self._sync_lock = threading.RLock()
+        self._synced: Optional[dict] = None
+        self._disk_sig: Optional[tuple] = None
+        self._file_lock_depth = 0  # re-entrant: guarded by _sync_lock
+        with self._sync_lock, self._file_lock(exclusive=True):
+            self._load_config()
+            if not self._load_failed:
+                self._mark_synced()
         self._load_audit_log()
+
+    @property
+    def _data(self) -> dict:
+        self._refresh_from_disk()
+        return self._store
+
+    @_data.setter
+    def _data(self, value: dict) -> None:
+        self._store = value
+
+    def _default_data(self) -> dict:
+        return {name: default(self) for name, default in CONFIG_SECTIONS.items()}
+
+    def _projection(self, data: dict) -> dict:
+        """The declared sections of ``data``: exactly what a save writes."""
+        return {
+            name: data.get(name, default(self))
+            for name, default in CONFIG_SECTIONS.items()
+        }
+
+    def _stat_sig(self) -> Optional[tuple]:
+        try:
+            st = os.stat(self.config_path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _mark_synced(self) -> None:
+        self._synced = copy.deepcopy(self._projection(self._store))
+        self._disk_sig = self._stat_sig()
+
+    def _file_lock(self, exclusive: bool):
+        """An advisory lock on ``config.yml.lock``, shared across processes."""
+        manager = self
+
+        class _Lock:
+            def __enter__(self):
+                self.fd = None
+                manager._file_lock_depth += 1
+                if manager._file_lock_depth > 1 or fcntl is None:
+                    return self
+                lock_path = manager.config_path.with_suffix(
+                    manager.config_path.suffix + ".lock"
+                )
+                try:
+                    self.fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                    fcntl.flock(self.fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                except OSError as e:
+                    logger.warning(f"Could not lock {lock_path}: {e}")
+                    if self.fd is not None:
+                        os.close(self.fd)
+                    self.fd = None
+                return self
+
+            def __exit__(self, *exc):
+                manager._file_lock_depth -= 1
+                if self.fd is not None:
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+                    os.close(self.fd)
+                return False
+
+        return _Lock()
+
+    def _invalidate_server_caches(self, name: str) -> None:
+        """Drop cached API client when another process updates or removes a server."""
+        self._clients.pop(name, None)
+
+    def _absorb_disk_changes(self) -> None:
+        """Merge what another process wrote since our last sync. Caller locks."""
+        if self._synced is None:
+            return
+        sig = self._stat_sig()
+        if sig is None or sig == self._disk_sig:
+            return
+        theirs = self._read_config_file(self.config_path)
+        if not isinstance(theirs, dict):
+            self._disk_sig = sig
+            return
+        theirs = self._projection(theirs)
+        servers_before = copy.deepcopy(self._store.get("servers") or {})
+        _merge_changes(self._synced, self._store, theirs)
+        self._synced = copy.deepcopy(theirs)
+        self._disk_sig = sig
+        servers_after = self._store.get("servers") or {}
+        for name in servers_before.keys() | servers_after.keys():
+            if servers_before.get(name) != servers_after.get(name):
+                self._invalidate_server_caches(name)
+        logger.debug(f"Merged external changes to {self.config_path}")
+
+    def _refresh_from_disk(self) -> None:
+        """Pick up another process's writes before a read (one stat when idle)."""
+        if getattr(self, "_disk_sig", None) is None or self._load_failed:
+            return
+        if self._stat_sig() == self._disk_sig:
+            return
+        with self._sync_lock, self._file_lock(exclusive=False):
+            self._absorb_disk_changes()
 
     @classmethod
     def instance(cls, config_path: str = "config.yml") -> "ConfigManager":
@@ -82,53 +233,90 @@ class ConfigManager:
 
         return ADMIN_USER_ID
 
+    @property
+    def _backup_path(self) -> Path:
+        """Path of the rotating backup written before each save."""
+        return self.config_path.with_suffix(self.config_path.suffix + ".bak")
+
+    @staticmethod
+    def _backup_worthy(path: Path) -> bool:
+        """Whether ``path`` is a complete config, fit to rotate into ``.bak``."""
+        try:
+            with open(path, "r") as f:
+                data = yaml.safe_load(f)
+        except Exception:
+            return False
+        return isinstance(data, dict) and "version" in data
+
+    def _read_config_file(self, path: Path) -> Optional[dict]:
+        """Read and parse a config file. Returns None if unreadable."""
+        try:
+            with open(path, "r") as f:
+                return yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"Failed to load config from {path}: {e}")
+            return None
+
     def _load_config(self):
-        """Load configuration from YAML file."""
+        """Load configuration from YAML file.
+
+        An existing but unreadable config is recovered from ``.bak`` if possible;
+        otherwise we run with empty in-memory state and refuse to overwrite disk.
+        """
         if not self.config_path.exists():
             self._init_default_config()
             return
 
-        try:
-            with open(self.config_path, "r") as f:
-                self._data = yaml.safe_load(f) or {}
+        data = self._read_config_file(self.config_path)
 
-            # Ensure all sections exist
-            self._data.setdefault("servers", {})
-            self._data.setdefault("default_server", None)
-            self._data.setdefault("users", {})
-            self._data.setdefault("server_access", {})
-            self._data.setdefault("chat_defaults", {})
-            self._data.setdefault("user_preferences", {})
-            # Migrate audit_log from config.yml to separate file (one-time)
-            if "audit_log" in self._data:
-                self._audit_log = self._data.pop("audit_log")
-                self._save_audit_log()
-                self._save_config()  # Save config without audit_log
+        if data is None and self._backup_path.exists():
+            logger.warning(
+                f"Config {self.config_path} unreadable, "
+                f"attempting recovery from {self._backup_path}"
+            )
+            data = self._read_config_file(self._backup_path)
+            if data is not None:
+                logger.info("Successfully recovered config from backup")
 
-            # Always trust admin_id from env
-            admin_id = self._get_admin_from_env()
+        if data is None:
+            self._load_failed = True
+            self._data = self._default_data()
+            self._audit_log = []
+            admin_id = self._data.get("admin_id")
             if admin_id:
-                self._data["admin_id"] = admin_id
                 self._ensure_admin_user(admin_id)
+            logger.error(
+                f"Config {self.config_path} is unreadable and no usable backup "
+                f"exists. Running with empty in-memory config and REFUSING to "
+                f"save, so the file is preserved for manual recovery."
+            )
+            return
 
-            logger.info(f"Loaded config from {self.config_path}")
-        except Exception as e:
-            logger.error(f"Failed to load config: {e}")
-            self._init_default_config()
+        self._data = data
+
+        # Ensure all declared sections exist
+        for name, default in CONFIG_SECTIONS.items():
+            if name not in self._data:
+                self._data[name] = default(self)
+
+        # Migrate audit_log from config.yml to separate file (one-time)
+        if "audit_log" in self._data:
+            self._audit_log = self._data.pop("audit_log")
+            self._save_audit_log()
+            self._save_config()  # Save config without audit_log
+
+        # Always trust admin_id from env
+        admin_id = self._get_admin_from_env()
+        if admin_id:
+            self._data["admin_id"] = admin_id
+            self._ensure_admin_user(admin_id)
+
+        logger.info(f"Loaded config from {self.config_path}")
 
     def _init_default_config(self):
         """Initialize with default configuration."""
         admin_id = self._get_admin_from_env()
-        self._data = {
-            "servers": {},
-            "default_server": None,
-            "admin_id": admin_id,
-            "users": {},
-            "server_access": {},
-            "chat_defaults": {},
-            "user_preferences": {},
-            "version": self.VERSION,
-        }
+        self._data = self._default_data()
         self._audit_log = []
         if admin_id:
             self._ensure_admin_user(admin_id)
@@ -147,25 +335,38 @@ class ConfigManager:
             self._save_config()
 
     def _save_config(self):
-        """Save configuration to YAML file."""
+        """Save configuration to YAML file atomically under cross-process lock."""
+        if self._load_failed:
+            logger.error(
+                f"Refusing to overwrite unreadable {self.config_path} with empty state"
+            )
+            return
+
+        with self._sync_lock, self._file_lock(exclusive=True):
+            self._absorb_disk_changes()
+            self._write_config_file()
+            if self._synced is not None or self._disk_sig is not None:
+                self._mark_synced()
+
+    def _write_config_file(self):
         try:
-            data = {
-                "servers": self._data.get("servers", {}),
-                "default_server": self._data.get("default_server"),
-                "admin_id": self._data.get("admin_id"),
-                "users": self._data.get("users", {}),
-                "server_access": self._data.get("server_access", {}),
-                "chat_defaults": self._data.get("chat_defaults", {}),
-                "version": self._data.get("version", self.VERSION),
-            }
-            with open(self.config_path, "w") as f:
-                yaml.dump(
-                    data,
-                    f,
-                    default_flow_style=False,
-                    sort_keys=False,
-                    allow_unicode=True,
-                )
+            data = self._projection(self._store)
+            text = yaml.dump(
+                data,
+                default_flow_style=False,
+                sort_keys=False,
+                allow_unicode=True,
+            )
+            if self._backup_worthy(self.config_path):
+                try:
+                    shutil.copy2(self.config_path, self._backup_path)
+                    os.chmod(self._backup_path, 0o600)
+                except OSError as e:
+                    logger.warning(f"Failed to back up config: {e}")
+
+            if self.config_path.exists():
+                os.chmod(self.config_path, 0o600)
+            atomic_write_text(self.config_path, text)
             logger.debug(f"Saved config to {self.config_path}")
         except Exception as e:
             logger.error(f"Failed to save config: {e}")
@@ -187,28 +388,29 @@ class ConfigManager:
             self._audit_log = []
 
     def _save_audit_log(self):
-        """Save audit log to separate file."""
+        """Save audit log to separate file atomically."""
         try:
             # Trim to max entries
             if len(self._audit_log) > self.MAX_AUDIT_LOG_ENTRIES:
                 self._audit_log = self._audit_log[-self.MAX_AUDIT_LOG_ENTRIES :]
 
             data = {"entries": self._audit_log}
-            with open(self.audit_log_path, "w") as f:
+            atomic_write_text(
+                self.audit_log_path,
                 yaml.dump(
                     data,
-                    f,
                     default_flow_style=False,
                     sort_keys=False,
                     allow_unicode=True,
-                )
+                ),
+            )
             logger.debug(f"Saved {len(self._audit_log)} audit log entries")
         except Exception as e:
             logger.error(f"Failed to save audit log: {e}")
 
     def reload(self):
-        """Reload configuration from file."""
-        self._load_config()
+        """Reload configuration from file (merging, never dropping our writes)."""
+        self._refresh_from_disk()
         self._load_audit_log()
 
     @property
